@@ -26,20 +26,17 @@
  */
 
 import { chromium } from 'playwright';
+import { launchOptions } from '../browser.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8123/index.html';
 const OUT = process.argv[2] || 'docs/screens';
-const CHROME = process.env.CHROME_PATH || [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium',
-].find((p) => fs.existsSync(p));
 
 /** A Client ID makes the sign-in screens render Google's real button. */
 const DEMO_CLIENT = '000000000000-nine31demo.apps.googleusercontent.com';
 
-const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+const browser = await chromium.launch(launchOptions());
 const problems = [];
 let count = 0;
 

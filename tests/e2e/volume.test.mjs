@@ -27,18 +27,14 @@
  */
 
 import { chromium } from 'playwright';
-import { existsSync, readFileSync } from 'node:fs';
+import { launchOptions } from '../../tools/browser.mjs';
+import { readFileSync } from 'node:fs';
 
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8123/index.html';
 const errors = [];
 
-const CHROME = process.env.CHROME_PATH || [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-].find((p) => existsSync(p));
 
-const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+const browser = await chromium.launch(launchOptions());
 const ctx = await browser.newContext({ viewport: { width: 1180, height: 950 } });
 const page = await ctx.newPage();
 

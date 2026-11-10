@@ -20,14 +20,11 @@
  */
 
 import { chromium } from 'playwright';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { launchOptions } from '../browser.mjs';
+import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8123/index.html';
-const CHROME = process.env.CHROME_PATH || [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome',
-].find((p) => existsSync(p));
 
 /**
  * What counts as a problem.
@@ -79,7 +76,7 @@ function payload() {
  * ------------------------------------------------------------------ */
 
 const browser = await chromium.launch({
-  ...(CHROME ? { executablePath: CHROME } : {}),
+  ...launchOptions(),
   args: ['--enable-precise-memory-info'],
 });
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });

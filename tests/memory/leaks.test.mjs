@@ -25,13 +25,9 @@
  */
 
 import { chromium } from 'playwright';
-import { existsSync } from 'node:fs';
+import { launchOptions } from '../../tools/browser.mjs';
 
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8123/index.html';
-const CHROME = process.env.CHROME_PATH || [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome',
-].find((p) => existsSync(p));
 
 let failures = 0;
 const check = (label, fn) => fn()
@@ -41,7 +37,7 @@ const check = (label, fn) => fn()
 const mb = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
 const browser = await chromium.launch({
-  ...(CHROME ? { executablePath: CHROME } : {}),
+  ...launchOptions(),
   args: ['--enable-precise-memory-info', '--js-flags=--expose-gc'],
 });
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });

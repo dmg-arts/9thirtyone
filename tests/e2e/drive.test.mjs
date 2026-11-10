@@ -34,14 +34,10 @@
  */
 
 import { chromium } from 'playwright';
-import { existsSync } from 'node:fs';
+import { launchOptions } from '../../tools/browser.mjs';
 
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8123/index.html';
 const ORIGIN = new URL(BASE).origin;
-const CHROME = process.env.CHROME_PATH || [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium',
-].find((p) => existsSync(p));
 
 const errors = [];
 const step = async (label, fn) => {
@@ -158,7 +154,7 @@ function makeDrive() {
  * a page wired to it
  * ------------------------------------------------------------------ */
 
-const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+const browser = await chromium.launch(launchOptions());
 
 async function pageWithDrive() {
   const ctx = await browser.newContext({ viewport: { width: 1180, height: 950 } });

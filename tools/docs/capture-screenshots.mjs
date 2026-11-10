@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { launchOptions } from '../browser.mjs';
 import fs from 'fs';
 
 const BASE = 'http://127.0.0.1:8123/index.html';
@@ -6,7 +7,7 @@ const OUT = process.argv[2];
 fs.mkdirSync(OUT, { recursive: true });
 
 const browser = await chromium.launch({
-  executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ...launchOptions(),
 });
 const ctx = await browser.newContext({ viewport: { width: 1240, height: 900 }, deviceScaleFactor: 2 });
 const page = await ctx.newPage();

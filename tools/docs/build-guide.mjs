@@ -6,6 +6,7 @@
  * is the renderer those rules were tuned against.
  */
 import { chromium } from 'playwright';
+import { launchOptions } from '../browser.mjs';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 
 const SHOTS = process.argv[2] || './shots';
@@ -44,10 +45,7 @@ let html = readFileSync('tools/docs/setup-guide.html', 'utf8')
 const tmp = '/tmp/setup-guide.inlined.html';
 writeFileSync(tmp, html);
 
-const CHROME = process.env.CHROME_PATH
-  || ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome']
-    .find((p) => existsSync(p));
-const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+const browser = await chromium.launch(launchOptions());
 const page = await browser.newPage();
 await page.goto(`file://${tmp}`, { waitUntil: 'networkidle' });
 await page.emulateMedia({ media: 'print' });

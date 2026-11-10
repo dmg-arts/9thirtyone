@@ -32,7 +32,8 @@
  */
 
 import { chromium } from 'playwright';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { launchOptions } from './browser.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -40,10 +41,6 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ICONS = resolve(HERE, '../icons');
 const MASTER = resolve(ICONS, '9thirtyone-icon.svg');
 
-const CHROME = process.env.CHROME_PATH || [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium',
-].find((p) => existsSync(p));
 
 const source = readFileSync(MASTER, 'utf8');
 
@@ -81,7 +78,7 @@ const TARGETS = [
   { file: 'icon-maskable-512.png', size: 512, svg: maskable },
 ];
 
-const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+const browser = await chromium.launch(launchOptions());
 
 for (const { file, size, svg } of TARGETS) {
   const ctx = await browser.newContext({

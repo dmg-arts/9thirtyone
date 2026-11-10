@@ -37,16 +37,13 @@
  */
 
 import { chromium } from 'playwright';
-import { existsSync, mkdirSync } from 'node:fs';
+import { launchOptions } from '../../tools/browser.mjs';
+import { mkdirSync } from 'node:fs';
 
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8123/index.html';
 const SHOTS = process.env.SHOTS || process.argv[2] || null;
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
-const CHROME = process.env.CHROME_PATH || [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium',
-].find((p) => existsSync(p));
 
 /** Phone, small tablet, laptop. The three shapes the app is actually used in. */
 const WIDTHS = [
@@ -288,7 +285,7 @@ const AUDIT = () => {
  * driving the app
  * ------------------------------------------------------------------ */
 
-const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+const browser = await chromium.launch(launchOptions());
 
 /*
  * Close the browser even when something throws on the way to the close below.

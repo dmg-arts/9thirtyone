@@ -29,6 +29,7 @@
  */
 
 import { chromium } from 'playwright';
+import { launchOptions } from '../browser.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,10 +37,6 @@ import { fileURLToPath } from 'node:url';
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8123/index.html';
 const OUT = process.argv[2] || 'tools/demo/demo-detachment.json';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const CHROME = process.env.CHROME_PATH || [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium',
-].find((p) => fs.existsSync(p));
 
 /* ------------------------------------------------------------------ *
  * the corpus
@@ -166,7 +163,7 @@ console.log(`corpus: ${rows.length} items (${clean.length} clean), 2 flagged cho
 console.log(`  hazing    — ${flags[0].text.slice(0, 72)}…`);
 console.log(`  integrity — ${flags[1].text.slice(0, 72)}…`);
 
-const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+const browser = await chromium.launch(launchOptions());
 const page = await browser.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));

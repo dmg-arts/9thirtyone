@@ -49,6 +49,12 @@ export const AUDIT_LABELS = {
   // Retired in v4, when Google accounts replaced app passwords. The label stays
   // so entries written before that still read properly in the viewer.
   'account.password_reset': 'Password reset',
+  // Written server-side by Code.gs in place of `account.updated` when roles
+  // move, so it never appears in AUDIT above — and without a label here the
+  // viewer fell back to the raw action string. That made the single most
+  // important row in the log, granting somebody the commander role, the one
+  // row that read as a dotted identifier. Det 752's log held 22 of them.
+  'account.roles.changed': 'Roles changed',
   'roster.rollover': 'Academic year advanced',
   'database.exported_anonymised': 'Anonymised export',
   'database.imported': 'Backup imported',

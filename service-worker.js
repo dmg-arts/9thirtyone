@@ -13,7 +13,7 @@
  * Bump CACHE_VERSION on release to roll users onto new assets.
  */
 
-const CACHE_VERSION = 'v58';
+const CACHE_VERSION = 'v59';
 const CACHE_NAME = `nine31-shell-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -29,6 +29,7 @@ const SHELL = [
   './js/analysis/text.js',
   './js/analysis/wordcloud.js',
   './js/app.js',
+  './js/audience.js',
   './js/audit.js',
   './js/auth.js',
   './js/config.js',

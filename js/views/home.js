@@ -107,10 +107,17 @@ export async function renderHome(root) {
     const stats = canDoMaintenance()
       ? await db.stats()
       : (await loadOverview()).stats;
-    remount(counts, 
+    // Only the counts that exist. `readStats` in the proxy returns requests,
+    // open requests, forms and accounts — `responses` and `students` come back
+    // undefined, so every cadre member in proxy mode read
+    // "undefined responses · undefined cadets" here, on the screen stage 7 made
+    // everyone land on. A missing badge is honest; `undefined` is not. The
+    // numbers return when the proxy learns to count them.
+    const known = (value) => Number.isFinite(value);
+    remount(counts,
       badge(`${stats.openRequests} open`, stats.openRequests ? 'ok' : 'neutral', 'send'),
-      badge(`${stats.responses} responses`, 'neutral', 'inbox'),
-      badge(`${stats.students} cadets`, 'neutral', 'users'));
+      known(stats.responses) ? badge(`${stats.responses} responses`, 'neutral', 'inbox') : null,
+      known(stats.students) ? badge(`${stats.students} cadets`, 'neutral', 'users') : null);
   } catch (err) {
     // Two different faults used to land here wearing the same face.
     //

@@ -157,13 +157,35 @@ let carried = null;
 const PROXY_CACHE_MS = 20_000;
 const proxyCache = new Map();
 
-/** Serves a proxy read from cache, or fetches and remembers it. */
+/**
+ * Serves a proxy read from cache, or fetches and remembers it.
+ *
+ * The entry holds the **promise**, not the resolved value, so two callers
+ * asking for the same read in the same tick share one Apps Script execution.
+ *
+ * That is not a micro-optimisation. `js/views/admin.js` renders the rollover
+ * guard and the activity panel on one screen load, and Det 752's 23 Nov 2026
+ * diagnostics show the resulting pair of `audit` calls arriving **1ms apart**,
+ * each taking 15-32s against a 60s timeout — and on 9 Nov, each taking the full
+ * 60s and failing. Remembering the resolved value could never have helped:
+ * neither call had resolved when the other started.
+ *
+ * A rejection is dropped rather than remembered, so a read that failed once is
+ * not served from cache for the rest of the window. The entry is only removed
+ * if it is still this call's — a write may have cleared it, and a later caller
+ * may already have put a fresh read in its place.
+ */
 async function viaCache(key, fetcher) {
   const hit = proxyCache.get(key);
-  if (hit && Date.now() - hit.at < PROXY_CACHE_MS) return hit.value;
-  const value = await fetcher();
-  proxyCache.set(key, { at: Date.now(), value });
-  return value;
+  if (hit && Date.now() - hit.at < PROXY_CACHE_MS) return hit.promise;
+  const promise = fetcher();
+  proxyCache.set(key, { at: Date.now(), promise });
+  try {
+    return await promise;
+  } catch (err) {
+    if (proxyCache.get(key)?.promise === promise) proxyCache.delete(key);
+    throw err;
+  }
 }
 
 /**
@@ -783,10 +805,55 @@ export async function applyRollover(moves, deactivate) {
 }
 
 /** Writes one audit entry. The actor comes from the token, never the client. */
+/**
+ * Actions the proxy already writes to the audit trail itself.
+ *
+ * Each of these is recorded server-side from the verified token's identity, and
+ * `withRoster` states why that is the stronger log: the client cannot decline
+ * to write it. What was never removed is the client's own `recordAudit` call
+ * afterwards — so in proxy mode every one of these produced **two entries**.
+ *
+ * Det 752's 23 Nov 2026 diagnostics show it twice over: thirteen `accountUpdate`
+ * calls each followed by a separate `recordAudit` round trip in one session, and
+ * an activity histogram reading **117 `account.created` for a detachment of ~58
+ * accounts**. Two costs, and the second is the serious one:
+ *
+ *   - Every roster change and deletion paid an extra ~3.5s round trip.
+ *   - **The accountability log showed every action twice.** A commander reading
+ *     two "Response deleted" rows cannot tell whether two responses were
+ *     deleted, which defeats the single purpose js/audit.js states for the log.
+ *
+ * It also doubled the audit folder, which is read one document at a time — the
+ * cost that was timing the audit read out to begin with. Removing the duplicate
+ * stops the growth; it cannot shrink what is already written.
+ *
+ * `account.roles.changed` is here although no client code writes it: the server
+ * emits it in place of `account.updated` when roles move, so the client's
+ * `account.updated` for that same edit is the duplicate.
+ *
+ * The maintenance actions are deliberately absent. `database.exported_anonymised`
+ * and friends are reachable only when `canDoMaintenance()` is true, which is
+ * `!usingProxy()`, so they never travel this path — and the proxy has no action
+ * for them to be recorded by.
+ */
+const SERVER_RECORDED_AUDIT = new Set([
+  'response.deleted',
+  'request.deleted',
+  'account.created',
+  'account.updated',
+  'account.roles.changed',
+  'account.deleted',
+  'roster.rollover',
+]);
+
 export async function writeAudit(entry) {
-  if (usingProxy()) {
-    forget(...INVALIDATES.auditWrite);
-    return recordAuditViaProxy(proxyUrl(), token(), entry);
-  }
-  return recordAuditDirect(entry.action, entry);
+  if (!usingProxy()) return recordAuditDirect(entry.action, entry);
+  // The cached audit read is stale either way: the server wrote an entry even
+  // when this call declines to write a second one.
+  forget(...INVALIDATES.auditWrite);
+  if (SERVER_RECORDED_AUDIT.has(entry.action)) return null;
+  return recordAuditViaProxy(proxyUrl(), token(), entry);
 }
+
+/** Exposed for `tests/unit/proxy.test.mjs`, which checks it against Code.gs. */
+export const serverRecordedAuditActions = () => [...SERVER_RECORDED_AUDIT];

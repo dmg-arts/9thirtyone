@@ -313,7 +313,13 @@ export async function buildDiagnostics() {
 
     // Where the folder's schema stands against this build — behind, level, or
     // mid-migration.
-    schema: await section(() => db.migrationStatus()),
+    // Proxy mode holds no adapter on this device, so `migrationStatus` throws
+    // and the section read `"unavailable"` — indistinguishable from a real
+    // failure, which is how both of Det 752's 23 Nov files reported it. Say
+    // which it is, the way the folder section already does.
+    schema: viaProxy()
+      ? 'not readable from this device (proxy mode)'
+      : await section(() => db.migrationStatus()),
 
     // Enough to tell a five-person pilot from a full wing, which is what decides
     // whether a slow screen is a defect or a volume.

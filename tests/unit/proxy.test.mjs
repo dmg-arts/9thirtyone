@@ -562,5 +562,65 @@ check('the rollback snapshot still matches the tag it claims to be', () => {
   }
 });
 
+/*
+ * The double-logging guard.
+ *
+ * Every action the server records itself must be one the client declines to
+ * record a second time. This went wrong silently and stayed wrong for the whole
+ * beta: `withRoster` was given a server-side audit write because a client could
+ * decline to make one, and the client's own `recordAudit` call was never
+ * removed — so in proxy mode each roster change and each deletion wrote two
+ * entries. Det 752's 23 Nov 2026 log held 117 `account.created` for ~58
+ * accounts, and a commander reading two "Response deleted" rows could not tell
+ * whether two responses were deleted.
+ *
+ * Source-checked rather than executed, like everything else here, and checked
+ * in both directions so neither side can drift alone.
+ */
+const serverAudited = new Set(
+  [...SOURCE.matchAll(/appendAudit\(root, \{\s*\n\s*action: '([^']+)'/g)].map((m) => m[1]));
+
+// `describeAccountChange` returns entries that `withRoster` appends, so its
+// actions are server-recorded too even though the appendAudit call site is
+// generic. Same for the rollover describe passed inline at the call site.
+const DESCRIBED = SOURCE.slice(
+  SOURCE.indexOf('function describeAccountChange'),
+  SOURCE.indexOf('function normaliseEmail'));
+for (const m of DESCRIBED.matchAll(/action: '([^']+)'/g)) serverAudited.add(m[1]);
+for (const m of SOURCE.slice(
+  SOURCE.indexOf("if (body.action === 'rollover')"),
+  SOURCE.indexOf("if (body.action === 'rollover')") + 600,
+).matchAll(/action: '([^']+)'/g)) serverAudited.add(m[1]);
+
+const declined = new Set(
+  [...CALLERS.slice(
+    CALLERS.indexOf('const SERVER_RECORDED_AUDIT = new Set(['),
+    CALLERS.indexOf('])', CALLERS.indexOf('const SERVER_RECORDED_AUDIT = new Set([')),
+  ).matchAll(/'([^']+)'/g)].map((m) => m[1]));
+
+check('every action the server audits is one the client declines to re-audit', () => {
+  const missing = [...serverAudited].filter((a) => !declined.has(a));
+  if (missing.length) {
+    throw new Error(`the server writes ${missing.join(', ')} itself, so the client must not `
+      + 'write them again — add them to SERVER_RECORDED_AUDIT in js/data-source.js, '
+      + 'or the audit log gets two rows per action');
+  }
+});
+
+check('the client declines nothing the server does not actually audit', () => {
+  const phantom = [...declined].filter((a) => !serverAudited.has(a));
+  if (phantom.length) {
+    throw new Error(`SERVER_RECORDED_AUDIT names ${phantom.join(', ')}, which Code.gs does not `
+      + 'write — so those actions would now be recorded by nobody at all');
+  }
+});
+
+check('the server-side audit set is not empty, so the checks above can fail', () => {
+  if (serverAudited.size < 4) {
+    throw new Error(`only found ${serverAudited.size} server-side audit actions in Code.gs, `
+      + 'so the regexes above have stopped matching and both checks are vacuous');
+  }
+});
+
 console.log(failures ? `\n${failures} proxy check(s) failed.` : '\nAll proxy checks passed.');
 process.exit(failures ? 1 : 0);

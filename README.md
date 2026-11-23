@@ -659,6 +659,8 @@ js/
                         roster, no feedback and no time finer than a month
   failures.js           counts what has gone wrong, by category, never by event
   audit.js              the activity log, append-only from the app's side
+  audience.js           who a feedback request is addressed to; the client's single
+                        copy of the rule the proxy enforces
   migrations.js         forward-only schema upgrades, one entry per version
   analysis/
     stats.js            descriptive stats, agreement, clustering, outliers

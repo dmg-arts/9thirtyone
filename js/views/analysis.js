@@ -20,6 +20,7 @@ import {
   deleteResponse as removeResponse, writeAudit,
 } from '../data-source.js';
 import { inSpaces } from '../panels.js';
+import { addressedTo } from '../audience.js';
 import { renderForm, formItems } from '../forms.js';
 import { navigate } from '../router.js';
 import { hasRole } from '../auth.js';
@@ -947,21 +948,32 @@ export async function renderAnalysis(host, { spaces = null } = {}) {
         if (mine !== generation) return;
 
         const submitted = new Set(receipts.map((r) => r.username));
-        const targeted = request.assignedUsernames?.length
-          ? students.filter((s) => request.assignedUsernames.includes(s.username))
-          : students.filter((s) => !request.asClass || !s.asClass || s.asClass === request.asClass);
+        // One audience rule, shared with the server's. The paraphrase this
+        // replaced treated a blank AS level as a wildcard, so a cadet whose
+        // `asClass` was empty was counted as outstanding on every AS-specific
+        // request — one the server never sent them and would refuse. They could
+        // never clear it, and they are precisely who this screen is for.
+        const targeted = addressedTo(request, students);
         const outstanding = targeted.filter((s) => !submitted.has(s.username));
+        // Counted against the people actually addressed. `submitted` comes from
+        // receipt history and `targeted` from the roster as it stands now, so
+        // somebody who submitted and is no longer addressed — a cadre member
+        // who held the cadet role while testing, say — would otherwise push
+        // this over 100%.
+        const onTarget = targeted.filter((s) => submitted.has(s.username)).length;
+        const extra = submitted.size - onTarget;
         // With nobody on the roster matching this form there is no denominator,
         // so completion is unknown rather than 0% — reporting a red zero next to
         // "8 submitted" would be three contradictory statements at once.
         const known = targeted.length > 0;
-        const pct = known ? Math.round((submitted.size / targeted.length) * 100) : null;
+        const pct = known ? Math.round((onTarget / targeted.length) * 100) : null;
 
         const held = request.anonymous && submitted.size > 0
           && submitted.size < PRIVACY.minResponsesToShow;
 
         card.querySelector('.counts').textContent = known
-          ? `${submitted.size} of ${targeted.length} submitted`
+          ? `${onTarget} of ${targeted.length} submitted`
+            + (extra > 0 ? ` · ${extra} from accounts no longer addressed` : '')
           : `${pluralize(submitted.size, 'response')} received`;
 
         remount(aside,

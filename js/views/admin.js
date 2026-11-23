@@ -774,7 +774,12 @@ async function auditCard() {
       + 'removes an entry.'),
     host);
 
-  loadAudit(6).then((all) => {
+  // Twelve months, not six, so this shares a cache key with the rollover guard
+  // above: `priorRolloverThisYear` asks for twelve on the same screen load, and
+  // `viaCache` can only collapse the pair if both ask for the same window. This
+  // panel takes the 60 most recent entries regardless, so a wider window costs
+  // nothing and shows more on a detachment with little history.
+  loadAudit(12).then((all) => {
     const rows = all.slice(0, 60);
     if (!rows.length) {
       remount(host, el('p', { class: 'muted' }, 'No recorded activity yet.'));

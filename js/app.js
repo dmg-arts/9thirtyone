@@ -8,7 +8,8 @@ import { $, el, icon, toast, mount, remount } from './util.js';
 import { applySettings, connection, isConfigured } from './state.js';
 import { db } from './storage/index.js';
 import { connectionStatus } from './data-source.js';
-import { route, startRouter, navigate, currentPath } from './router.js';
+import { route, startRouter, navigate, currentPath, currentPattern } from './router.js';
+import { recordFailure } from './failures.js';
 import { renderHome } from './views/home.js';
 import { renderSetup } from './views/setup.js';
 import { renderJoin } from './views/join.js';
@@ -366,7 +367,38 @@ window.addEventListener('beforeinstallprompt', (event) => {
   window.__nine31InstallPrompt = event;
 });
 
+/*
+ * Client-side failures, counted as well as shown.
+ *
+ * Until 30 Nov 2026 an uncaught error left **no trace in a diagnostics file at
+ * all** — the file counted Drive, proxy and queue failures and nothing the
+ * client itself did. That gap had a cost the day it was closed: Det 752
+ * reported a sign-in that "isn't logging in" with no message on screen, which
+ * is precisely the shape of a rejection nobody caught, and the only instrument
+ * that could have named it was a console on a machine nobody could reach.
+ *
+ * The code is fixed and the route is a pattern. **Never the message** — it
+ * carries folder names, emails and free text, and the diagnostics file's whole
+ * value is that a cadre member can read it before pressing send.
+ */
 window.addEventListener('unhandledrejection', (event) => {
   console.error('[unhandled]', event.reason);
+  recordFailure('client', 'unhandled-rejection', currentPattern());
   toast(event.reason?.message || 'Something went wrong.', 'danger', 6000);
+});
+
+/*
+ * Synchronous throws, which never reach `unhandledrejection`.
+ *
+ * Deliberately silent on screen. By the time one of these fires the render it
+ * interrupted has usually already left a blank panel, and a toast on top of a
+ * blank page tells somebody what they can already see. It is recorded so the
+ * file can say it happened.
+ *
+ * `error` also fires for a stylesheet or image that failed to load, where there
+ * is no exception object — worth telling apart, because a missing asset after a
+ * service-worker update is a different fault from a bug in a view.
+ */
+window.addEventListener('error', (event) => {
+  recordFailure('client', event.error ? 'error' : 'resource', currentPattern());
 });

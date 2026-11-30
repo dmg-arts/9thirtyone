@@ -46,7 +46,7 @@
  * field-by-field assertion only proves the fields somebody thought of are clean.
  */
 
-import { APP, GOOGLE_CLIENT_ID, DB_LAYOUT } from './config.js';
+import { APP, GOOGLE_CLIENT_ID, DB_LAYOUT, effectiveRoles } from './config.js';
 import { connection, settings } from './state.js';
 import { db } from './storage/index.js';
 import {
@@ -54,7 +54,7 @@ import {
 } from './storage/proxy.js';
 import { queueState } from './storage/queue.js';
 import { failureCounts } from './failures.js';
-import { currentIdToken } from './session.js';
+import { currentIdToken, currentUser } from './session.js';
 
 /**
  * Proxy mode, asked locally.
@@ -182,6 +182,46 @@ async function build() {
   };
 }
 
+/**
+ * Who is signed in on this device, as roles and nothing else.
+ *
+ * Added 30 Nov 2026, and the reason is specific. Det 752 reported staff refused
+ * at the instructor and cadre gates while the database administrator gate let
+ * them through, and **no diagnostics field could say what roles those accounts
+ * held** — the roster is excluded by design, and the session was not reported at
+ * all. The one fact that would have answered it in a second was missing.
+ *
+ * **Both lists, because the divergence is the bug.** `hasRole()` and the route
+ * guards read `effectiveRoles`, where cadre implies instructor and commander
+ * implies both; `signInWithGoogle`'s own check reads the literal roster strings.
+ * When those two disagree an account passes one gate and is refused at another,
+ * so printing them side by side makes that visible instead of inferred.
+ *
+ * **Safe under this file's contract, and the line is worth stating.** Role ids
+ * are a closed set of fixed identifiers — `student`, `instructor`, `cadre`,
+ * `commander`, `admin` — carrying no name, no email, no username and no AS
+ * level. They describe the person *generating and sending the file*, which makes
+ * this self-disclosure rather than exposure of a third party. At a five-person
+ * detachment a role set may well identify its holder; that is acceptable only
+ * because the holder is the sender, and it is why nothing here is ever recorded
+ * about anybody else.
+ *
+ * Read from `session.js` and `config.js` directly rather than through
+ * `auth.js`'s `activeRoles()`, which is the same expression. auth.js pulls in
+ * data-source, and this file's whole dependency discipline is that it imports
+ * only narrow leaves — see the note at the top.
+ */
+function session() {
+  const who = currentUser();
+  if (!who) return { signedIn: false };
+  const roles = who.roles || [];
+  return {
+    signedIn: true,
+    roles: [...roles],
+    effectiveRoles: effectiveRoles(roles),
+  };
+}
+
 /** How this device is pointed at a detachment, with nothing that addresses it. */
 function install() {
   const conn = connection.get();
@@ -302,12 +342,14 @@ export async function buildDiagnostics() {
       proxyUrl: 'removed — it is a working address, kept out of a file that travels',
       timestamps: 'reduced to the month; round trips keep spacing, not wall-clock',
       clientId: 'reported as shared-default, custom or absent',
+      session: 'role identifiers only — never the name, email or username',
     },
     notice: 'Technical information about this installation only. It contains no '
       + 'roster, no feedback and no free text, and nothing here identifies a cadet.',
 
     build: await section(build),
     install: install(),
+    session: session(),
     platform: platform(),
     proxy: await section(proxy),
 

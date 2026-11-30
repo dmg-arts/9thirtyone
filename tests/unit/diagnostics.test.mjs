@@ -164,6 +164,86 @@ check('every module that records a failure passes a code, never a message', () =
   }
 });
 
+/* ---------- the route a failure happened on (added 30 Nov 2026) ---------- */
+
+check('a failure records the route it happened on, deduplicated', () => {
+  clearFailures();
+  recordFailure('client', 'unhandled-rejection', '/instructor');
+  recordFailure('client', 'unhandled-rejection', '/instructor');
+  recordFailure('client', 'unhandled-rejection', '/cadre');
+  const [row] = failureCounts();
+  if (row.count !== 3) throw new Error(`counted ${row.count}, expected 3`);
+  if (!Array.isArray(row.routes)) throw new Error('no routes recorded');
+  if (row.routes.join(',') !== '/instructor,/cadre') {
+    throw new Error(`routes were ${JSON.stringify(row.routes)} — expected the set, deduplicated`);
+  }
+});
+
+check('the route set is bounded, so it cannot become an event log', () => {
+  clearFailures();
+  for (let i = 0; i < 20; i++) recordFailure('client', 'error', `/route-${i}`);
+  const [row] = failureCounts();
+  if (row.routes.length > 5) {
+    throw new Error(`kept ${row.routes.length} routes — an ordered history is the thing `
+      + 'this module exists not to keep');
+  }
+});
+
+check('a failure with no route still counts, and adds no empty field', () => {
+  clearFailures();
+  recordFailure('drive', 404);
+  const [row] = failureCounts();
+  if (row.count !== 1) throw new Error('the old two-argument call stopped counting');
+  if ('routes' in row) throw new Error('a route-less failure invented a routes field');
+});
+
+check('recording a route still cannot throw, even with storage disabled', () => {
+  const real = globalThis.localStorage;
+  globalThis.localStorage = fakeStorage({ broken: true });
+  try {
+    recordFailure('client', 'error', '/instructor');
+  } catch (err) {
+    throw new Error(`it threw: ${err.message}`);
+  } finally {
+    globalThis.localStorage = real;
+  }
+});
+
+/* ---------- the session section (added 30 Nov 2026) ---------- */
+
+check('the report names the signed-in roles, and both lists of them', () => {
+  // Both, because the divergence is the bug: `hasRole` reads effectiveRoles and
+  // the sign-in gate reads the literal roster strings, so an account can pass
+  // one gate and be refused at another. Printing one list would hide exactly
+  // the fault this field was added to diagnose.
+  if (!/session:\s*session\(\)/.test(source)) {
+    throw new Error('buildDiagnostics does not emit a session section');
+  }
+  if (!/roles:\s*\[\.\.\.roles\]/.test(source)) throw new Error('the literal roles are not reported');
+  if (!/effectiveRoles:\s*effectiveRoles\(roles\)/.test(source)) {
+    throw new Error('the effective roles are not reported, so a raw/effective divergence stays invisible');
+  }
+});
+
+check('the session section reports roles and nothing else about the person', () => {
+  const body = source.slice(source.indexOf('function session()'),
+    source.indexOf('function install()'));
+  for (const field of ['name', 'email', 'username', 'idToken', 'asClass', 'id:']) {
+    if (body.includes(field)) {
+      throw new Error(`the session section reaches for \`${field}\` — role ids only, `
+        + 'because the roster is excluded from this file by design');
+    }
+  }
+});
+
+check('diagnostics does not import auth.js to get the roles', () => {
+  // `activeRoles()` is the same expression, but auth.js pulls in data-source,
+  // and this file is a leaf by design — see the dependency note at its top.
+  if (/from '\.\/auth\.js'/.test(source)) {
+    throw new Error('diagnostics.js imports auth.js, which drags data-source into the startup path');
+  }
+});
+
 console.log(failures
   ? `\n${failures} diagnostics check(s) failed.`
   : '\nDiagnostics carry technical facts and nothing else.');

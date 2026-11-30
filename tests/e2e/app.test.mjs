@@ -3614,12 +3614,19 @@ await step('the diagnostics file contains nothing that identifies anybody', asyn
 
     try {
       const { buildDiagnostics } = await import('/js/diagnostics.js');
-      const text = JSON.stringify(await buildDiagnostics(), null, 2);
+      const report = await buildDiagnostics();
+      const text = JSON.stringify(report, null, 2);
 
       const auth = await import('/js/auth.js');
 
       return {
         bytes: text.length,
+        // The section added 30 Nov 2026. The leak check below already covers it
+        // — `people` holds every roster name, email and username — so what is
+        // left to prove is that it is actually *populated*, which a source check
+        // cannot show. A field that quietly reports nothing is worse than no
+        // field, because the next person reads an empty list as "no roles".
+        session: report.session,
         leaked: [
           ...Object.entries(secrets)
             .filter(([, value]) => text.includes(value))
@@ -3644,6 +3651,26 @@ await step('the diagnostics file contains nothing that identifies anybody', asyn
     throw new Error(`a precise timestamp reached the file: ${result.times.join(', ')}`);
   }
   if (!result.hasSignal) throw new Error('the file carries none of the technical facts it exists for');
+  // Proven against a real signed-in session in a real browser, because the
+  // reason this field exists is that Det 752's refusals could not be diagnosed
+  // without it — and an empty one would have been just as useless.
+  if (result.signedIn) {
+    if (!result.session?.signedIn) {
+      throw new Error('somebody is signed in and the report says otherwise');
+    }
+    if (!result.session.roles?.length) {
+      throw new Error('the session section reported no roles for a signed-in account');
+    }
+    if (!result.session.effectiveRoles?.length) {
+      throw new Error('the session section reported no effective roles');
+    }
+    const missing = result.session.roles.filter((r) => !result.session.effectiveRoles.includes(r));
+    if (missing.length) {
+      throw new Error(`effectiveRoles dropped a held role: ${missing.join(', ')} — it must be a superset`);
+    }
+    console.log(`       session: ${result.session.roles.join(', ')}`
+      + ` -> ${result.session.effectiveRoles.join(', ')}`);
+  }
   console.log(`       diagnostics: ${(result.bytes / 1024).toFixed(1)} KB, nothing identifying`);
 });
 

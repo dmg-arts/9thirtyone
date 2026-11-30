@@ -32,6 +32,9 @@ import { LS } from './config.js';
 /** Distinct where/code pairs kept. Beyond this the rarest are dropped. */
 const KEPT = 40;
 
+/** Route patterns remembered per counter. A set, not a history. */
+const ROUTES_PER_ROW = 5;
+
 const month = () => new Date().toISOString().slice(0, 7);
 
 /** Every counter recorded on this device, newest activity last. */
@@ -52,18 +55,32 @@ export function failureCounts() {
  *   `'queue'`. Never a message: messages carry folder names and free text.
  * @param {string|number} code  what kind of failure — an HTTP status, or a short
  *   fixed word like `'timeout'` or `'network'`.
+ * @param {string|null} [route]  the **route pattern** it happened on, from
+ *   `currentPattern()` in `js/router.js` — `'/instructor'`, never
+ *   `'/instructor?tab=database'`. Added 30 Nov 2026, because a count that says
+ *   *something failed fourteen times* and cannot say *where* sent two people
+ *   guessing for an evening. Patterns are a closed set and carry no record ids;
+ *   a path would carry both. Passed in rather than read from the router here, so
+ *   this module keeps its single import and stays a counter rather than
+ *   acquiring a dependency on the thing it counts.
  */
-export function recordFailure(where, code) {
+export function recordFailure(where, code, route = null) {
   try {
     const key = `${where}:${code}`;
     const rows = failureCounts();
     const found = rows.find((r) => `${r.where}:${r.code}` === key);
-    if (found) {
-      found.count += 1;
-      found.lastMonth = month();
-    } else {
-      rows.push({ where: String(where), code: String(code), count: 1, firstMonth: month(), lastMonth: month() });
+    const row = found
+      || { where: String(where), code: String(code), count: 0, firstMonth: month(), lastMonth: month() };
+    row.count += 1;
+    row.lastMonth = month();
+    // Where it has been seen, deduplicated and bounded. The *set* is the signal
+    // — one failure on four routes is a different bug from four on one — and an
+    // ordered log of them would be the event trail this module exists to avoid.
+    if (route) {
+      const seen = Array.isArray(row.routes) ? row.routes : [];
+      row.routes = seen.includes(route) ? seen : [...seen, String(route)].slice(-ROUTES_PER_ROW);
     }
+    if (!found) rows.push(row);
 
     // Keep the ones that happen most: a counter at one is noise, a counter at
     // four hundred is the report.

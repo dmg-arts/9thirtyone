@@ -57,6 +57,19 @@ export function navigate(path, { replace = false } = {}) {
 }
 
 
+/**
+ * The *pattern* of the route being rendered, e.g. `'/instructor'`.
+ *
+ * Deliberately the pattern and not the path. Patterns are a closed set declared
+ * in `js/app.js`, so they carry no record ids, no query string and nothing a
+ * person typed — which is what makes this safe to put in a diagnostics file,
+ * where `currentPath()` would not be. `/instructor/create/:id` stays as the
+ * colon form rather than becoming `/instructor/create/req_abc123`.
+ */
+export function currentPattern() {
+  return current?.pattern || null;
+}
+
 /** Path portion of the hash, without the query string. */
 export function currentPath() {
   return (location.hash.slice(1) || '/').split('?')[0];

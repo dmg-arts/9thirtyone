@@ -200,6 +200,69 @@ await step('roles are enforced, not just recorded', async () => {
   if (!/does not have instructor access/i.test(msg)) throw new Error(`message was: ${msg}`);
 });
 
+/*
+ * The gate the suite could run and still not exercise.
+ *
+ * `signInAs` has always called the real `signInWithGoogle`, so the role check
+ * was covered — but only ever with the founder, who holds `admin` and
+ * `instructor` as literal roster strings, and with a cadet refused at the
+ * instructor door. Both are cases where the literal list and `effectiveRoles`
+ * agree, so the one branch where they differ was never run.
+ *
+ * It differs for every member of staff at a real detachment. Cadre implies
+ * instructor and commander implies both, which is what lets a cadre member open
+ * the Instructor Panel without being listed as one. `signInWithGoogle` compared
+ * the literal list, so those accounts were refused at the door while `hasRole`
+ * let them stay in the same panel once they were inside by another route. Det
+ * 752's entire staff met it on 30 Nov 2026; the database administration door
+ * kept working because `admin` is never implied, which is what made it look
+ * like a fault in two panels rather than one gate.
+ *
+ * These are browser checks rather than unit ones because the refusal they are
+ * about is thrown by the real function against a real roster.
+ */
+await step('a cadre account signs in at the instructor door, holding instructor by implication',
+  async () => {
+    const CADRE = 'msgt.okafor@det025.edu';
+    const listed = await page.evaluate(async ([email]) => {
+      const a = await import('/js/auth.js');
+      const made = await a.createAccount({ email, name: 'MSgt Okafor', roles: ['cadre'] });
+      return made.roles;
+    }, [CADRE]);
+    if (listed.includes('instructor')) {
+      throw new Error(`the roster listed cadre as instructor too (${listed}), so this `
+        + 'check proves nothing about implication');
+    }
+    const account = await signInAs(CADRE, 'MSgt Okafor', 'instructor');
+    if (!account.roles.includes('cadre')) {
+      throw new Error(`signed in holding ${account.roles}`);
+    }
+  });
+
+await step('a commander signs in at the cadre door, two implications deep', async () => {
+  const CO = 'lt.col.hale@det025.edu';
+  await page.evaluate(async ([email]) => {
+    const a = await import('/js/auth.js');
+    await a.createAccount({ email, name: 'Lt Col Hale', roles: ['commander', 'admin'] });
+  }, [CO]);
+  await signInAs(CO, 'Lt Col Hale', 'cadre');
+  await signInAs(CO, 'Lt Col Hale', 'instructor');
+});
+
+await step('implication does not reach the roles nothing implies', async () => {
+  // The fix widens the gate, so the boundary matters as much as the opening.
+  // Nothing implies `student` and nothing implies `admin` — a commander is not
+  // a cadet and is not a database administrator by virtue of command.
+  const notACadet = await signInFails('lt.col.hale@det025.edu', 'student');
+  if (!/does not have/i.test(notACadet)) {
+    throw new Error(`a commander reached the cadet door: ${notACadet}`);
+  }
+  const notAnAdmin = await signInFails('msgt.okafor@det025.edu', 'admin');
+  if (!/does not have/i.test(notAnAdmin)) {
+    throw new Error(`a cadre member reached database administration: ${notAnAdmin}`);
+  }
+});
+
 await step('a deactivated account cannot sign in', async () => {
   await page.evaluate(async ([email]) => {
     const a = await import('/js/auth.js');

@@ -318,7 +318,16 @@ export async function signInWithGoogle(profile, requiredRole = null, rawToken = 
   if (account.active === false) {
     throw new Error('That account has been deactivated. Ask an administrator.');
   }
-  if (requiredRole && !account.roles?.includes(requiredRole)) {
+  // `effectiveRoles`, not the roster's literal list. Cadre implies instructor and
+  // commander implies both, everywhere else in the app — `hasRole` at the bottom of
+  // this file, `activeRoles`, `canOpenPanel`, `doorFor` a few lines into
+  // `renderLogin`. This gate compared the raw list, so a cadre member or a commander
+  // was refused at the Instructor and Cadre doors while being allowed to stay in
+  // either panel once inside by any other route. `admin` is absent from
+  // `ROLE_IMPLIES` on purpose and so is only ever held literally, which is why
+  // Database Administration was the one door that kept working and why this read as
+  // three unrelated faults. Det 752, 30 Nov 2026.
+  if (requiredRole && !effectiveRoles(account.roles || []).includes(requiredRole)) {
     // This refusal is different in kind from the two above it, and the screen
     // needs to be able to tell. A missing roster entry or a deactivated account
     // is something only an administrator can fix. This one means the account is

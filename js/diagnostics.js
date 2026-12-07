@@ -388,6 +388,16 @@ export async function buildDiagnostics() {
         forms: stats.forms,
         requests: stats.requests,
         openRequests: stats.openRequests,
+        // The roster headcount, and the only population count proxy mode can
+        // actually answer today. `readStats` has returned it since proxy mode
+        // shipped; this block never named it, so it was served on every overview
+        // and discarded here — invisibly, because `JSON.stringify` drops an
+        // undefined value and a field nobody named looks exactly like a field the
+        // server declined to send. Found 7 Dec 2026, from a file that could not
+        // say whether 117 `account.created` entries meant a roster with
+        // duplicates on it. The four below still come back undefined and need a
+        // paste; this one never did.
+        accounts: stats.accounts,
         students: stats.students,
         instructors: stats.instructors,
         admins: stats.admins,

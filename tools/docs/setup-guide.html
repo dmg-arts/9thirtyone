@@ -772,6 +772,41 @@
     delete. The prompt tells it to leave those people out and list them separately instead.</p>
   </div>
 
+  <h3>Identify your instructors</h3>
+  <p><strong>Nothing arrives as an instructor, and this step is the easiest one to miss.</strong> A
+  roster built from a personnel list is cadets and cadre, because a detachment&rsquo;s own records
+  track who is enrolled rather than who teaches. Until somebody says who the instructors are, the
+  app has no subjects to gather feedback about: <em>By instructor</em> lists only cadre, and
+  feedback about instruction cannot be attributed to the people who delivered it. Nothing looks
+  broken, which is exactly why it is worth doing before you send a single join link.</p>
+
+  <ol class="steps">
+    <li><strong>Work out who teaches.</strong> At most detachments the instructors are upperclassmen
+    who teach lowerclassmen, trained at a seminar. They stay cadets &mdash; one account holds both
+    roles, and that is the normal case rather than an exception.</li>
+    <li><strong>Open each of them in Database Administration</strong> and tick <em>Instructor</em>
+    beside the cadet role they already have. <strong>Leave the cadet role on:</strong> they still
+    answer feedback addressed to their own AS level, and removing it would take that away.</li>
+    <li><strong>Or do it in the CSV and save yourself the clicking.</strong> Put
+    <code>student instructor</code> in the <code>roles</code> column before importing. An exported
+    roster can be edited the same way and imported back, so this also works after the fact for a
+    whole class at once.</li>
+  </ol>
+
+  <div class="note">
+    <strong class="title">What the role grants, and why to say it out loud</strong>
+    <p>Instructor is not a label &mdash; it is read access. An instructor can read every response in
+    the shared space and run analysis on it. So promoting a cadet puts them in the group that reads
+    what other cadets wrote, and at most detachments that group is the respondents&rsquo; own
+    upperclassmen.</p>
+    <p><strong>That is the intended design, and cadets should be told it plainly.</strong> Anonymous
+    feedback stays anonymous &mdash; nothing links a response to who wrote it, and anonymous results
+    stay hidden until three people have answered. But &ldquo;your instructors can see the
+    results&rdquo; means the cadets a year or two above you, not only the cadre. Say so when you
+    brief them. Implying a wall between instructors that does not exist is the one thing that would
+    cost you the trust this all runs on.</p>
+  </div>
+
   <h3>Telling them how to get in</h3>
   <p>Adding someone to the roster does not notify them. The one message this app can send is an
   optional notice when a feedback request opens, which is off unless an administrator switches it

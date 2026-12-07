@@ -244,6 +244,38 @@ check('diagnostics does not import auth.js to get the roles', () => {
   }
 });
 
+check('the scale block names every count the server actually returns', () => {
+  // The bug this prevents, found 7 Dec 2026: `readStats` has returned `accounts`
+  // since proxy mode shipped and this block never named it, so the roster
+  // headcount was in every proxy response and in no diagnostics file — while the
+  // beta plan was written as though `scale.accounts` existed and could settle a
+  // denominator question. Naming fields individually is right and deliberate;
+  // what was missing is anything checking that list against the server's.
+  //
+  // `JSON.stringify` drops an undefined value, which is why the omission looks
+  // identical to a field the server declined to send. That is the whole reason
+  // this has to be a source check rather than a read of a generated file.
+  const proxy = read('tools/proxy/Code.gs');
+  const stats = proxy.slice(proxy.indexOf('function readStats('));
+  const returned = /return\s*\{([^}]*)\}/.exec(stats);
+  if (!returned) {
+    throw new Error("cannot find readStats's return in Code.gs, so this check is vacuous");
+  }
+  const keys = [...returned[1].matchAll(/(\w+)\s*:/g)].map((m) => m[1]);
+  if (keys.length < 4) {
+    throw new Error(`readStats looks like it returns ${keys.length} field(s) — the pattern `
+      + 'has drifted and this check is no longer reading the real list');
+  }
+  const block = source.slice(source.indexOf('scale: await section'), source.indexOf('health: {'));
+  if (!block) throw new Error('cannot find the scale block in diagnostics.js');
+  const missing = keys.filter((k) => !new RegExp(`\\b${k}:`).test(block));
+  if (missing.length) {
+    throw new Error(`readStats returns \`${missing.join('`, `')}\` and the scale block never `
+      + `names ${missing.length === 1 ? 'it' : 'them'}, so the server sends the value and the `
+      + 'file throws it away');
+  }
+});
+
 console.log(failures
   ? `\n${failures} diagnostics check(s) failed.`
   : '\nDiagnostics carry technical facts and nothing else.');

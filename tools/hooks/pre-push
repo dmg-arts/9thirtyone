@@ -1,0 +1,145 @@
+#!/bin/sh
+#
+# pre-push — main is in lockdown; 1.5 work lives on staging.
+#
+# Installed 7 Dec 2026, when main was frozen at 1.4.5-beta.1 and the 1.5 line
+# moved to the staging origin. The beta plan has called a pre-push hook "the
+# real mechanism" since October and never had one, on the grounds that nothing
+# can enforce anything. This is the enforcement.
+#
+# WHY A HOOK AND NOT DISCIPLINE
+#
+# GitHub Pages serves `main` root, so **a push to main is a production deploy**
+# to a detachment with a live beta on it. There is no CI, no staging deploy and
+# no review step between `git push` and fifty people. The resting checkout is
+# `v1.4` precisely so a bare `git push` cannot reach production, but that is a
+# convention and conventions lose to muscle memory at the end of a long session.
+#
+# WHAT IT DOES
+#
+#   to origin/main   refuses unless NINE31_RELEASE=1 is set, then runs the
+#                    enforcement tests (which include the CACHE_VERSION rule and
+#                    the documents' version agreement), and refuses a change to
+#                    a host-identity file without a second override.
+#   to the staging    refuses any ref whose CNAME claims the production
+#   remote           hostname. Two repositories claiming 9thirtyone.app while a
+#                    detachment is live on it is the one staging mistake with a
+#                    production blast radius.
+#   anything else    allowed. Pushing v1.4 or v1.5 to origin as a backup is
+#                    fine; only `main` is locked.
+#
+# WHY test:unit AND NOT npm test
+#
+# Deliberate, and the reasoning matters more than the choice. The full suite is
+# about six minutes including the layout audit, and a six-minute hook is a hook
+# that gets bypassed with --no-verify inside a fortnight — at which point it
+# protects nothing and everyone believes it does. `test:unit` is about thirty
+# seconds and carries the two checks that exist for exactly this moment:
+# shell.test.mjs (a SHELL path changed since the last release tag without a
+# CACHE_VERSION bump) and docs.test.mjs (package.json and js/config.js disagree
+# about the version the PDF covers were built from). Running the whole suite
+# before a release is a standing rule for the human; this is the floor, not the
+# ceiling.
+#
+# TO REINSTALL after a fresh clone:
+#
+#   cp tools/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+#
+# It lives in .git/hooks rather than via core.hooksPath on purpose: core.hooksPath
+# points at a tracked directory, so checking out a branch that predates this file
+# would silently disarm the hook. .git/hooks is branch-independent.
+
+set -u
+
+remote_url="${2:-}"
+zero='0000000000000000000000000000000000000000'
+
+fail() {
+  printf '\n  PUSH REFUSED — %s\n\n' "$1" >&2
+  exit 1
+}
+
+# Which origin is this? The staging repository shares the project name, so match
+# the more specific pattern first.
+to_production=0
+case "$remote_url" in
+  *9thirtyone-staging*)  to_production=0 ;;
+  *dmg-arts/9thirtyone*) to_production=1 ;;
+esac
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -n "${local_ref:-}" ] || continue
+  [ "$local_sha" = "$zero" ] && continue   # a deletion; nothing to inspect
+
+  # ---------------------------------------------------------------- staging
+  if [ "$to_production" -eq 0 ]; then
+    cname=$(git show "$local_sha:CNAME" 2>/dev/null | tr -d '[:space:]')
+    case "$cname" in
+      ''|staging.9thirtyone.app) : ;;
+      *) fail "that ref carries CNAME '$cname', and this is the staging remote.
+  Pushing the production hostname into a second Pages repository would have two
+  repositories claiming 9thirtyone.app while a detachment is live on it.
+  Push refs/heads/staging, which carries the overlay commit." ;;
+    esac
+    continue
+  fi
+
+  # ------------------------------------------------------------ origin/main
+  [ "$remote_ref" = 'refs/heads/main' ] || continue
+
+  if [ "${NINE31_RELEASE:-}" != '1' ]; then
+    fail "main is in lockdown, and a push to it is a production deploy.
+  GitHub Pages serves main root, so this would reach Det 752 at their next launch.
+  1.5 work belongs on v1.5 and goes to the staging origin:
+
+      git push staging refs/heads/staging:main --force
+
+  If this really is a release, say so deliberately:
+
+      NINE31_RELEASE=1 git push origin main"
+  fi
+
+  # A host-identity file is never part of an ordinary release.
+  if [ "$remote_sha" != "$zero" ]; then
+    hostfiles=$(git diff --name-only "$remote_sha" "$local_sha" -- \
+      CNAME .nojekyll manifest.json robots.txt 'google*.html' 2>/dev/null)
+    if [ -n "$hostfiles" ] && [ "${NINE31_ALLOW_HOST_FILES:-}" != '1' ]; then
+      fail "this release changes a file that decides what host the app claims:
+
+$(printf '      %s\n' $hostfiles)
+  Getting one of these wrong takes production off its domain or hands the
+  Search Console token to another host, and neither shows up in a test.
+  If it is intended:
+
+      NINE31_RELEASE=1 NINE31_ALLOW_HOST_FILES=1 git push origin main"
+    fi
+  fi
+
+  # The tests below read the WORKING TREE, not the commit being pushed, so they
+  # only mean something when the two are the same thing. Found while testing this
+  # hook from the staging checkout: shell.test.mjs reported the STAGING
+  # manifest.json as an unbumped SHELL change and refused the push — the right
+  # answer for the wrong reason. Make the reason the right one.
+  head_sha=$(git rev-parse HEAD)
+  if [ "$head_sha" != "$local_sha" ]; then
+    fail "you are pushing $(git rev-parse --short "$local_sha") to main while this
+  checkout is at $(git rev-parse --short HEAD) ($(git rev-parse --abbrev-ref HEAD)).
+  The release tests read the working tree, so they would be testing something other
+  than what you are about to serve. Check out the ref you are releasing first."
+  fi
+  if [ -n "$(git status --porcelain)" ]; then
+    fail "the working tree is dirty, and the release tests read the working tree
+  rather than the commit being pushed. Commit or stash first, so that what is
+  tested is what gets served."
+  fi
+
+  printf '\n  Release push to main. Running the enforcement tests...\n\n' >&2
+  if ! npm run --silent test:unit >/tmp/nine31-prepush.log 2>&1; then
+    tail -25 /tmp/nine31-prepush.log >&2
+    fail "the unit tier is not green, so this is not a release.
+  Full log: /tmp/nine31-prepush.log"
+  fi
+  printf '  Unit tier green. Remember the full suite is the standing rule.\n\n' >&2
+done
+
+exit 0

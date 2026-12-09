@@ -256,6 +256,14 @@ function install() {
  * a stale `Code.gs` reports perfectly healthy. It is one unauthenticated GET
  * that costs no `UrlFetch` quota, and it is the difference between fixing
  * something and guessing.
+ *
+ * **And the version alone is not enough**, which took until 9 Dec 2026 to
+ * notice. `PROXY_VERSION` moves at a release; `BUILD` moves on every edit, and
+ * `doGet` has returned both since 1.4 while `checkProxy` passed on only the
+ * first. Two pastes of the same release — which is exactly what a fix after a
+ * paste produces — were indistinguishable from each other in this file. `build`
+ * is now carried, so "did the paste take" is answerable from an artefact the
+ * detachment sends rather than from a `curl` only the developer can run.
  */
 async function proxy() {
   const conn = connection.get();
@@ -273,7 +281,16 @@ async function proxy() {
     deployment: await section(async () => {
       const result = await checkProxy(conn.proxyUrl);
       return result.ok
-        ? { reachable: true, version: result.version, configured: result.configured, ms: result.ms }
+        ? {
+          reachable: true,
+          version: result.version,
+          // The content fingerprint, which is what makes a redeploy verifiable
+          // when the version has not moved — and which is the whole question
+          // between two pastes of the same release. See `checkProxy`.
+          build: result.build,
+          configured: result.configured,
+          ms: result.ms,
+        }
         : { reachable: false };
     }),
     summary,

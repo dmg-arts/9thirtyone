@@ -330,7 +330,24 @@ export async function checkProxy(url) {
         + 'Project Settings → Script Properties and add FOLDER_ID and CLIENT_ID, then Save.',
     };
   }
-  return { ok: true, version: body.version, configured: true, ms };
+  // `build` as well as `version`, and the omission mattered more than it looks.
+  //
+  // `Code.gs` has carried a `BUILD` content fingerprint since 1.4 for one stated
+  // reason: "`PROXY_VERSION` only changes at release, so during a development
+  // cycle every build reports the same version and `doGet` cannot tell a fresh
+  // deployment from a stale one." `doGet` duly returns it — and this function
+  // discarded it, so the one mechanism built to answer "did the paste take"
+  // could not reach any screen or any diagnostics file.
+  //
+  // Found 9 Dec 2026 by needing it: a staging re-paste that moves `BUILD`
+  // 314fefc8 -> 3efaa3e1 without moving `PROXY_VERSION` off 1.5.0 was
+  // indistinguishable in a diagnostics file. Same shape as the `scale.accounts`
+  // omission found 7 Dec — a field the server always sent, dropped by the client,
+  // invisible because the absence looks identical to a server that never sent it.
+  //
+  // Safe to carry: a hash of a file that is public in the repository. It
+  // addresses the deployment's *contents*, never the deployment.
+  return { ok: true, version: body.version, build: body.build || null, configured: true, ms };
 }
 
 /**

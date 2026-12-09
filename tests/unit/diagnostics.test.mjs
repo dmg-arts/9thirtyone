@@ -276,6 +276,63 @@ check('the scale block names every count the server actually returns', () => {
   }
 });
 
+check('every field doGet returns is either carried or deliberately dropped', () => {
+  // The second instance of the same bug, found 9 Dec 2026 and two days after the
+  // first. `Code.gs` has returned a `BUILD` content fingerprint from `doGet`
+  // since 1.4, for one stated reason — `PROXY_VERSION` only moves at a release,
+  // so during a development cycle every build reports the same version and
+  // `doGet` is the only way to tell a fresh deployment from a stale one.
+  // `checkProxy` passed on the version and dropped the fingerprint, so the one
+  // mechanism built to answer "did the paste take" reached no screen and no
+  // diagnostics file. It was noticed by needing it: a staging re-paste moving
+  // BUILD 314fefc8 -> 3efaa3e1 without moving PROXY_VERSION off 1.5.0 was
+  // invisible in a file.
+  //
+  // So the check is not "does it carry `build`" — that would pass for ever
+  // without noticing the next field. It is that **every** key `doGet` returns
+  // has been decided about: forwarded, or listed below as deliberately dropped.
+  // A new field added to the server's health response has to be chosen either
+  // way rather than silently vanishing.
+  const proxy = read('tools/proxy/Code.gs');
+  const doGet = proxy.slice(proxy.indexOf('function doGet()'), proxy.indexOf('function doPost('));
+  const returned = /return json\(\{([^}]*)\}/.exec(doGet);
+  if (!returned) {
+    throw new Error("cannot find doGet's return in Code.gs, so this check is vacuous");
+  }
+  const keys = [...returned[1].matchAll(/(\w+)\s*:/g)].map((m) => m[1]);
+  if (keys.length < 4) {
+    throw new Error(`doGet looks like it returns ${keys.length} field(s) — the pattern has `
+      + 'drifted and this check is no longer reading the real list');
+  }
+
+  // Structural, not descriptive. `ok` and `service` are how `checkProxy` decides
+  // whether it is talking to a proxy at all, and `configured` it both reads and
+  // re-states; none of the three describes *which build* is deployed.
+  const dropped = new Set(['ok', 'service', 'configured']);
+
+  const client = read('js/storage/proxy.js');
+  const health = client.slice(client.indexOf('export async function checkProxy'),
+    client.indexOf('export async function fetchBundle'));
+  const unhandled = keys.filter((k) => !dropped.has(k) && !new RegExp(`body\\.${k}\\b`).test(health));
+  if (unhandled.length) {
+    throw new Error(`doGet returns \`${unhandled.join('`, `')}\`, which checkProxy neither reads `
+      + 'nor is listed as deliberately dropping — so the server sends it and the client throws '
+      + 'it away. Forward it, or add it to `dropped` in this check with the reason');
+  }
+
+  // And the half that matters for this file: what checkProxy forwards has to
+  // reach the deployment block, or it stops at the storage layer.
+  const block = source.slice(source.indexOf('deployment: await section'),
+    source.indexOf('summary,', source.indexOf('deployment: await section')));
+  if (!block) throw new Error('cannot find the deployment block in diagnostics.js');
+  for (const field of ['version', 'build']) {
+    if (!new RegExp(`\\b${field}:`).test(block)) {
+      throw new Error(`checkProxy returns \`${field}\` and the deployment block never names it, `
+        + 'so a detachment sends a file that cannot say which build answered');
+    }
+  }
+});
+
 console.log(failures
   ? `\n${failures} diagnostics check(s) failed.`
   : '\nDiagnostics carry technical facts and nothing else.');

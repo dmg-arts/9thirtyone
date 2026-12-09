@@ -107,12 +107,16 @@ export async function renderHome(root) {
     const stats = canDoMaintenance()
       ? await db.stats()
       : (await loadOverview()).stats;
-    // Only the counts that exist. `readStats` in the proxy returns requests,
-    // open requests, forms and accounts — `responses` and `students` come back
+    // Only the counts that exist. `readStats` in the proxy returned requests,
+    // open requests, forms and accounts — `responses` and `students` came back
     // undefined, so every cadre member in proxy mode read
     // "undefined responses · undefined cadets" here, on the screen stage 7 made
-    // everyone land on. A missing badge is honest; `undefined` is not. The
-    // numbers return when the proxy learns to count them.
+    // everyone land on. A missing badge is honest; `undefined` is not.
+    //
+    // `PROXY_VERSION` 1.5.0 answers both, so these badges appear by themselves
+    // once a detachment pastes it — no client change. The guard stays: a
+    // detachment on an older deployment still has to get a missing badge rather
+    // than a wrong one, and that is now the only thing holding this up.
     const known = (value) => Number.isFinite(value);
     remount(counts,
       badge(`${stats.openRequests} open`, stats.openRequests ? 'ok' : 'neutral', 'send'),

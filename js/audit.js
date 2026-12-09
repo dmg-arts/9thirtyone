@@ -23,7 +23,7 @@
  */
 
 import { APP, DB_LAYOUT, LS } from './config.js';
-import { makeId, nowIso } from './util.js';
+import { makeId, nowIso, recentMonths } from './util.js';
 import { db } from './storage/index.js';
 
 /** Actions worth a permanent record. Anything destructive or privileged. */
@@ -123,10 +123,15 @@ export async function record(action, info = {}) {
  */
 export async function recent({ months = 6, limit = 200 } = {}) {
   const out = [];
-  const cursor = new Date();
 
-  for (let i = 0; i < months && out.length < limit; i++) {
-    const key = `${DB_LAYOUT.folders.audit}/${cursor.toISOString().slice(0, 7)}`;
+  // `recentMonths` rather than a Date cursor. Stepping a Date back a month at a
+  // time repeats a month on the 29th, 30th and 31st — see the note on it in
+  // `js/util.js` — and a repeated month here is read twice, so every entry in
+  // it appears twice in the viewer and the oldest month asked for is never
+  // visited at all.
+  for (const month of recentMonths(months)) {
+    if (out.length >= limit) break;
+    const key = `${DB_LAYOUT.folders.audit}/${month}`;
     try {
       const entries = await db.listRawFolder(key);
       for (const entry of entries) {
@@ -136,7 +141,6 @@ export async function recent({ months = 6, limit = 200 } = {}) {
     } catch (err) {
       console.warn('[audit] could not read', key, err);
     }
-    cursor.setMonth(cursor.getMonth() - 1);
   }
 
   return out

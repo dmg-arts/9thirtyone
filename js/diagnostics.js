@@ -395,8 +395,9 @@ export async function buildDiagnostics() {
         // undefined value and a field nobody named looks exactly like a field the
         // server declined to send. Found 7 Dec 2026, from a file that could not
         // say whether 117 `account.created` entries meant a roster with
-        // duplicates on it. The four below still come back undefined and need a
-        // paste; this one never did.
+        // duplicates on it. The four below need a paste — `readStats` answers
+        // all four from `PROXY_VERSION` 1.5.0, and until a detachment deploys it
+        // they stay undefined and absent from the file; this one never did.
         accounts: stats.accounts,
         students: stats.students,
         instructors: stats.instructors,

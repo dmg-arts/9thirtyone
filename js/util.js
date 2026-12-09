@@ -176,6 +176,39 @@ export function fromDateInput(value, endOfDay = false) {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+/**
+ * The last `count` months as `YYYY-MM` keys, newest first, in UTC.
+ *
+ * Arithmetic on integers rather than on a Date, and that is the whole reason it
+ * exists. Walking back with `cursor.setMonth(cursor.getMonth() - 1)` **repeats
+ * a month and drops one** on any day a shorter month cannot hold: from 31 March
+ * it lands on 31 February, which Date normalises to 3 March, so the walk reads
+ * March twice and never reaches January. `recent()` in `js/audit.js` did
+ * exactly that, which meant that on three days of the month the activity log
+ * showed every entry from the current month twice and silently omitted the
+ * oldest month asked for — a log that reads as though two things happened when
+ * one did, which is the single thing `js/audit.js` says the log exists to avoid.
+ * The same fault was in `readAudit` in the proxy and was fixed there in 1.5.0.
+ *
+ * UTC, because that is the month an audit entry is filed under: the folder key
+ * is `at.slice(0, 7)` of an ISO timestamp.
+ *
+ * `from` is here so a test can pin a month-end date. The bug appears on three
+ * days a month and on none of the others, so a check that uses today's date is
+ * a check that passes for twenty-eight days and then does not.
+ */
+export function recentMonths(count, from = new Date()) {
+  let year = from.getUTCFullYear();
+  let month = from.getUTCMonth();
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    out.push(`${year}-${String(month + 1).padStart(2, '0')}`);
+    month -= 1;
+    if (month < 0) { month = 11; year -= 1; }
+  }
+  return out;
+}
+
 export function pluralize(n, one, many = `${one}s`) {
   return `${n} ${n === 1 ? one : many}`;
 }

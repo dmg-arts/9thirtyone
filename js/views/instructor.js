@@ -414,10 +414,27 @@ async function tabDatabase(host, { panel } = {}) {
     connectionStatus(),
   ]);
 
+  /**
+   * One number, or a dash where there is no number.
+   *
+   * **The dash is a bug fix, found 9 Dec 2026 while adding the counts to the
+   * proxy.** In proxy mode this panel takes its figures from `loadOverview`
+   * rather than `db.stats()` (see the fork above), and `readStats` returned
+   * neither `responses` nor `students` before `PROXY_VERSION` 1.5.0 — so
+   * `String(undefined)` put the literal word **"undefined"** into two of the
+   * four cards on the Database tab, which is the panel a commander and an
+   * administrator use. It has read that way at Det 752 since the 23 Oct
+   * install, and nothing reported it because the browser suite runs the local
+   * backend, where `db.stats()` answers everything.
+   *
+   * The guard stays after the paste. A detachment still on 1.4.0 gets a dash
+   * instead of a lie, which is the same choice `js/views/home.js` makes for its
+   * badges and for the same reason.
+   */
   const statCard = (label, value, note = null) =>
     el('div', { class: 'stat' },
       el('div', { class: 'stat__label' }, label),
-      el('div', { class: 'stat__value' }, String(value)),
+      el('div', { class: 'stat__value' }, Number.isFinite(value) ? String(value) : '—'),
       note && el('div', { class: 'stat__note' }, note));
 
   /**

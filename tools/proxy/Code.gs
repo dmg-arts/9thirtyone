@@ -81,7 +81,7 @@ var PROXY_VERSION = '1.5.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = '314fefc8';
+var BUILD = '3efaa3e1';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
@@ -2592,32 +2592,71 @@ function readAudit(root, months) {
  */
 function readStats(root) {
   var spaces = Object.keys(SPACE_FOLDERS);
-  var total = 0;
-  var open = 0;
-  var forms = 0;
+
+  // **Stages 2b and 2c, applied here too — and the measurement is why.**
+  // Adding the response count cost `overview` 8 Apps Script calls and a round
+  // trip, measured in the harness at staging's real shape, on the screen a
+  // diagnostics file from 9 Dec 2026 shows being loaded nine times in five
+  // minutes. That is not a price worth paying for a count, so the walk it was
+  // added to got the treatment the rest of the file already had.
+  //
+  // What was wrong: `readFolderDocs` resolves its path from the root on every
+  // call, so this re-resolved `root -> cadre` for requests, again for forms and
+  // again for responses, and then spent its own listing *and* its own batched
+  // read per folder. Six folders, twelve round trips. Now each space's home
+  // folder is resolved once and its collections are addressed inside it, and
+  // every requests and forms folder is read in one pass.
+  //
+  // The home path is derived from `spacePath` rather than from the space's name,
+  // so a change to `SPACE_FOLDERS` flows through here instead of silently
+  // disagreeing with it.
+  var requestFolders = [];
+  var formFolders = [];
   var responseFolders = [];
+
   for (var s = 0; s < spaces.length; s++) {
-    var requests = readFolderDocs(root, spacePath(spaces[s], 'requests'));
-    for (var i = 0; i < requests.length; i++) {
-      total++;
-      if (!requests[i].status || requests[i].status === 'open') open++;
-    }
-    forms += readFolderDocs(root, spacePath(spaces[s], 'forms')).length;
+    var declared = spacePath(spaces[s], 'requests');
+    var home = declared.length > 1 ? findFolder(root, declared.slice(0, -1)) : root;
+    if (!home) continue;
+
+    var requests = findFolder(home, ['requests']);
+    if (requests) requestFolders.push(requests.getId());
+    var formsHome = findFolder(home, ['forms']);
+    if (formsHome) formFolders.push(formsHome.getId());
 
     // One folder per request that has ever been answered, gathered here and
     // counted in a single listing below rather than one listing per space.
-    var answers = findFolder(root, spacePath(spaces[s], 'responses'));
+    var answers = findFolder(home, ['responses']);
     if (answers) {
       var subs = answers.getFolders();
       while (subs.hasNext()) responseFolders.push(subs.next().getId());
     }
   }
 
+  var docs = readDocsInFolders_(requestFolders.concat(formFolders));
+
+  var total = 0;
+  var open = 0;
+  for (var r = 0; r < requestFolders.length; r++) {
+    var rows = docs[requestFolders[r]] || [];
+    for (var i = 0; i < rows.length; i++) {
+      total++;
+      // `alreadyOpen` rather than a fourth copy of the rule. Its own comment
+      // claimed this function used it, and until now that was not true.
+      if (alreadyOpen(rows[i].status)) open++;
+    }
+  }
+
+  var forms = 0;
+  for (var f = 0; f < formFolders.length; f++) {
+    forms += (docs[formFolders[f]] || []).length;
+  }
+
   var responses = 0;
   if (responseFolders.length) {
     var counts = countDocsInFolders_(responseFolders);
-    for (var f = 0; f < responseFolders.length; f++) {
-      responses += counts[responseFolders[f]] || 0;
+    for (var c = 0; c < responseFolders.length; c++) {
+      responses += counts[responseFolders[c]] || 0;
     }
   }
 

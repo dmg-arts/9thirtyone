@@ -496,6 +496,24 @@ check('the overview costs the same whether a term holds ten answers or four hund
     throw new Error(`outbound calls grew with answers: ${light.calls} at 20 answers -> `
       + `${heavy.calls} at 400 — the count is fetching document bodies`);
   }
+  // **An absolute ceiling as well as a comparison, and this is the assertion
+  // that was missing.** The first version of this check asserted only that the
+  // cost was flat in the number of answers — which was true, and which let a
+  // real regression through: adding the response count took `overview` from 12
+  // round trips to 13 and from 17 Apps Script calls to 25, flat in answers the
+  // whole way. Flatness is the growth shape; it says nothing about the level.
+  // Stages 2b and 2c applied to `readStats` brought it to 3 round trips, below
+  // the deployed 1.4.0's 12.
+  //
+  // Twenty requests here, so the ceiling is a claim about a term's worth of
+  // folders and not about today: one listing and one batched read across every
+  // requests and forms folder, one listing for the response count, and nothing
+  // per folder.
+  if (light.batches > 4) {
+    throw new Error(`${light.batches} round trips for the overview, budget 4 — the deployed `
+      + '1.4.0 spent one listing and one batched read per folder, and that is what this '
+      + 'ceiling exists to stop coming back');
+  }
   console.log(`       overview: ${light.batches} round trips and ${light.calls} outbound calls at `
     + `20 answers, ${heavy.batches} and ${heavy.calls} at 400`);
 });

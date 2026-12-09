@@ -383,6 +383,123 @@ check('By-instructor costs the same whether a term holds five requests or twenty
     + `at 5 requests, ${twenty.ops} and ${twenty.batches} at 20 — flat`);
 });
 
+/*
+ * The audit read, which was the slowest round trip Det 752 ever reported.
+ *
+ * The 7 Dec 2026 diagnostics file measured it from the outside: six `audit`
+ * round trips of 16.1, 19.2, 19.9, 23.2, 25.1 and **39.0 s** against a 60 s
+ * client timeout — for a *three* month read of 249 entries. The Activity panel
+ * asks for twelve months and the CSV export for twenty-four, so the deployed
+ * 1.4.0 was inside a factor of two of a screen that could not load at all.
+ *
+ * The cost was one path walk, one listing and one batched read **per month**,
+ * and half of it was re-resolving `root -> audit` for a folder the loop had
+ * just had in its hand. Flat in months now, which is the claim worth
+ * defending: a regression to per-month work is invisible in behaviour and
+ * shows up only at a detachment with a year of history.
+ */
+check('the audit read costs the same for three months as for twenty-four', () => {
+  const build = () => {
+    const proxy = detachment(1);
+    // Det 752's real shape on 7 Dec 2026: 249 entries, October heaviest.
+    const seed = (back, count) => {
+      const now = new Date();
+      const key = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1))
+        .toISOString().slice(0, 7);
+      for (let i = 0; i < count; i++) {
+        proxy.root.put(['audit', key], `aud_${key}_${i}.json`, {
+          id: `aud_${key}_${i}`, action: 'account.created', at: `${key}-15T12:00:00.000Z`,
+          actor: { username: 'admin' }, summary: 'x', severe: false,
+        });
+      }
+    };
+    seed(0, 24);
+    seed(1, 60);
+    seed(2, 165);
+    return proxy;
+  };
+
+  const cost = (months) => {
+    const proxy = build();
+    resetOps();
+    const out = proxy.post({ action: 'audit', idToken: as('admin'), months });
+    if (!out.ok) throw new Error(`the audit read was refused: ${out.error}`);
+    if (out.entries.length !== 249) {
+      throw new Error(`read ${out.entries.length} of 249 seeded entries, so this measures nothing`);
+    }
+    return { ops: ops(), batches: net().batches };
+  };
+
+  const three = cost(3);
+  const twentyFour = cost(24);
+
+  if (twentyFour.ops > three.ops || twentyFour.batches > three.batches) {
+    throw new Error(`24 months cost ${twentyFour.ops} calls and ${twentyFour.batches} round trips `
+      + `against ${three.ops} and ${three.batches} for 3 — the per-month walk is back`);
+  }
+  // A ceiling as well as a comparison: flat and expensive would pass the test
+  // above. Three months of entries should be one enumeration, one listing and
+  // one batched read, plus the roster read doPost makes to find the caller.
+  if (three.batches > 4) {
+    throw new Error(`${three.batches} round trips for the whole audit read, budget 4`);
+  }
+  console.log(`       audit: ${three.ops} Apps Script calls and ${three.batches} round trips `
+    + `for 249 entries, the same at 24 months as at 3`);
+});
+
+/*
+ * The overview, which every staff member loads on the Home screen.
+ *
+ * 1.5.0 added four counts to it, one of which walks every request's responses
+ * folder. That is affordable only because `countDocsInFolders_` lists names and
+ * never fetches a body — so the cost has to stay flat in the amount of feedback
+ * collected, not merely small today.
+ */
+check('the overview costs the same whether a term holds ten answers or four hundred', () => {
+  const cost = (perRequest) => {
+    const proxy = detachment(1);
+    for (let r = 0; r < 20; r++) {
+      proxy.root.put(['requests'], `req_${r}.json`, {
+        id: `req_${r}`, formId: 'form_1', title: `R${r}`, status: 'open',
+        asClass: 'AS200', space: 'shared', assignedUsernames: [],
+      });
+      for (let i = 0; i < perRequest; i++) {
+        proxy.root.put(['responses', `req_${r}`], `res_${i}.json`,
+          { id: `res_${r}_${i}`, requestId: `req_${r}`, answers: { q1: 7 } });
+      }
+    }
+    resetOps();
+    const out = proxy.post({ action: 'overview', idToken: as('admin') });
+    if (!out.ok) throw new Error(`the overview was refused: ${out.error}`);
+    if (out.stats.responses !== 20 * perRequest) {
+      throw new Error(`counted ${out.stats.responses} of ${20 * perRequest}`);
+    }
+    return { ops: ops(), batches: net().batches, calls: net().calls, bytes: net().bytes };
+  };
+
+  const light = cost(1);
+  const heavy = cost(20);
+
+  if (heavy.batches > light.batches) {
+    throw new Error(`round trips grew with answers: ${light.batches} at 20 answers -> `
+      + `${heavy.batches} at 400 — something is reading response bodies`);
+  }
+
+  // **Outbound calls, not bytes, and the first draft of this check got it
+  // wrong.** Bytes grow either way: a listing of 400 names is twenty times the
+  // listing of 20, measured at 23,085 against 4,645 here, so a byte ceiling
+  // fails against a correct implementation. What separates counting from
+  // reading is the call count — `fetchAll` is one round trip but Apps Script
+  // charges quota per request inside it, so reading 400 documents is 400
+  // outbound calls where counting them is one listing.
+  if (heavy.calls > light.calls) {
+    throw new Error(`outbound calls grew with answers: ${light.calls} at 20 answers -> `
+      + `${heavy.calls} at 400 — the count is fetching document bodies`);
+  }
+  console.log(`       overview: ${light.batches} round trips and ${light.calls} outbound calls at `
+    + `20 answers, ${heavy.batches} and ${heavy.calls} at 400`);
+});
+
 console.log(failures
   ? `\n${failures} load check(s) failed.`
   : '\nThe proxy costs what it should at a detachment’s real size.');

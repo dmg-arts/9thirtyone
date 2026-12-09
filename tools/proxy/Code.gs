@@ -64,7 +64,7 @@
 // 1.2.0 is skipped deliberately: it was deployed, degraded a testbed twice for
 // reasons never found, and was withdrawn. No deployment should ever claim it
 // again, and a doGet reporting 1.1.0 is how a rollback from here is confirmed.
-var PROXY_VERSION = '1.4.0';
+var PROXY_VERSION = '1.5.0';
 
 /**
  * A content fingerprint of this file, so a redeploy can be confirmed when the
@@ -81,7 +81,7 @@ var PROXY_VERSION = '1.4.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = 'a15f3d4d';
+var BUILD = '314fefc8';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
@@ -509,6 +509,26 @@ function doPost(e) {
     if (request.status && request.status !== 'open') {
       return fail('That feedback is closed.');
     }
+    // The two dates the editor offers and the server never read, added 1.5.0.
+    //
+    // Both refusals reach a cadet as `Could not submit: <this sentence>` in a
+    // toast with no wrapper, so each has to read as a whole thought — the same
+    // constraint the answered-request refusal was written to in 1.4. The
+    // wording is taken from `whyClosed` in `js/views/student.js` on purpose, so
+    // the cadet who meets the refusal and the cadet who sees the greyed-out
+    // card are told the same thing in the same words.
+    //
+    // These are not theoretical. The client filters both out of the cadet's
+    // list, so the only way to reach them is a stale open tab, a queued
+    // submission that drains after the deadline, or a request hand-built
+    // against the endpoint. The first two are ordinary.
+    if (opensLater(request)) {
+      return fail('That feedback has not opened yet.');
+    }
+    if (pastDue(request)) {
+      return fail('The deadline for that feedback has passed. '
+        + 'Ask your instructor to reopen it if you still need to submit.');
+    }
     if (!isAddressedTo(request, account)) {
       return fail('That feedback was not assigned to you.');
     }
@@ -905,6 +925,27 @@ function opensLater(request) {
   if (!request.opensAt) return false;
   var at = new Date(request.opensAt).getTime();
   return !isNaN(at) && at > Date.now();
+}
+
+/**
+ * True when a request's due date has passed.
+ *
+ * 1.5.0, and the mirror of `opensLater`. The editor has offered a due date
+ * since v4 and the server has never read it, so an instructor who set one
+ * believing it stopped submissions was wrong: the client hides a past-due
+ * request from the cadet's list, and nothing refused a submission that reached
+ * the server anyway. `dueAt` is written by `fromDateInput(value, true)`, which
+ * is 23:59:59 local serialised to an absolute instant, so comparing it to
+ * `Date.now()` needs no timezone of its own.
+ *
+ * An unparseable value is deliberately *not* past due. A request nobody can
+ * date-check should stay answerable rather than become quietly unanswerable,
+ * which is the failure mode an instructor could not diagnose.
+ */
+function pastDue(request) {
+  if (!request.dueAt) return false;
+  var at = new Date(request.dueAt).getTime();
+  return !isNaN(at) && at < Date.now();
 }
 
 /**
@@ -1347,13 +1388,91 @@ function describeAccountChange(before, result) {
     };
   }
 
+  // Which of the patchable fields actually moved.
+  //
+  // `'Updated ' + who` was the entire entry for every roster edit that was not
+  // a role change, which made the one edit that decides *who can sign in as
+  // this account* — the Google address it matches on — read exactly like a
+  // corrected spelling. Carried over from 1.4.2: the client used to write its
+  // own entry saying "Changed the sign-in email for X to Y", and removing that
+  // duplicate was right, but it took the sentence with it. This is the one
+  // place the de-duplication made the log less informative.
+  //
+  // Still `account.updated`, deliberately. A new action id would need a label
+  // in `AUDIT_LABELS` and an entry in `SERVER_RECORDED_AUDIT`, both client-side
+  // and both shipping on their own schedule — and between the paste and the
+  // client release the viewer would render the one row that matters as a raw
+  // dotted identifier, which is precisely the defect the `account.roles.changed`
+  // label was added to fix. The summary is what the viewer and the CSV export
+  // both show in their Detail column, so the sentence is the whole fix.
+  var moved = [];
+  for (var f = 0; f < PATCHABLE.length; f++) {
+    var field = PATCHABLE[f];
+    // Roles are handled above and never reach here; `active` is compared by its
+    // meaning rather than its value, because absent and `true` both mean active
+    // and a record that gains an explicit `active: true` has not changed.
+    if (field === 'roles' || field === 'active') continue;
+    if (String(previous[field] || '') !== String(account[field] || '')) moved.push(field);
+  }
+  var wasActive = previous.active !== false;
+  var nowActive = account.active !== false;
+  if (wasActive !== nowActive) moved.push('active');
+
+  // Who the sentence is about, which is not `who`: on an email change `who` is
+  // the *new* address, and naming the account by the thing that just changed
+  // makes the entry unreadable against the one before it.
+  var person = account.username || account.name || account.id;
+
+  if (moved.indexOf('email') !== -1) {
+    return {
+      action: 'account.updated',
+      summary: 'Changed the sign-in email for ' + person + ' to '
+        + (account.email || 'none') + ' (was ' + (previous.email || 'none') + ')'
+        + (moved.length > 1 ? '; also ' + withoutField(moved, 'email').join(', ') : ''),
+      target: who,
+      detail: { fields: moved, emailFrom: previous.email || null, emailTo: account.email || null },
+      // Severe for the same reason a role change is: it changes who can read
+      // this detachment's feedback, and it is the only edit that can hand an
+      // account to a different person outright.
+      severe: true
+    };
+  }
+
+  if (moved.indexOf('active') !== -1) {
+    return {
+      action: 'account.updated',
+      summary: (nowActive ? 'Reactivated ' : 'Deactivated ') + person
+        + (moved.length > 1 ? '; also changed ' + withoutField(moved, 'active').join(', ') : ''),
+      target: who,
+      detail: { fields: moved, active: nowActive },
+      // Deactivation is how somebody is denied sign-in without being removed,
+      // so it decides access just as directly.
+      severe: true
+    };
+  }
+
   return {
     action: 'account.updated',
-    summary: 'Updated ' + who,
+    // An edit that changed nothing still writes an entry, because `patchAccount`
+    // always stamps `updatedAt`. Saying so is more use than 'Updated X', which
+    // is what such a row looked like before and was indistinguishable from an
+    // edit that mattered.
+    summary: moved.length
+      ? 'Updated ' + who + ': ' + moved.join(', ')
+      : 'Updated ' + who + ' (no roster field changed)',
     target: who,
-    detail: null,
+    detail: { fields: moved },
     severe: false
   };
+}
+
+/** The moved-field list without one entry, for a summary that already named it. */
+function withoutField(fields, skip) {
+  var out = [];
+  for (var i = 0; i < fields.length; i++) {
+    if (fields[i] !== skip) out.push(fields[i]);
+  }
+  return out;
 }
 
 function normaliseEmail(value) {
@@ -2345,15 +2464,93 @@ function readRoster(root) {
   return (doc && doc.users) || [];
 }
 
-/** Audit entries, newest month first, walking back from today. */
-function readAudit(root, months) {
-  var out = [];
-  var cursor = new Date();
+/**
+ * The months to look in, newest first, as `yyyy-MM` keys.
+ *
+ * Arithmetic on integers rather than on a Date, and that is the whole point.
+ * The old walk was `cursor.setMonth(cursor.getMonth() - 1)` from today, which
+ * **repeats a month and drops one** on any day a shorter month cannot hold: on
+ * 31 March, stepping back a month lands on 31 February, which Date normalises
+ * to 3 March — so the sequence reads March, March, February and January is
+ * never visited. A repeated month is read twice and its entries appear twice,
+ * which is exactly the ambiguity the 1.4.2 de-duplication was fixing, arriving
+ * by a different route. The same pattern is in `recent()` in `js/audit.js`.
+ *
+ * Months are UTC, matching `appendAudit`, which files under `at.slice(0, 7)`
+ * of an ISO timestamp.
+ *
+ * `from` exists only so this is testable. The bug above appears on three days
+ * of the month and on none of the others, so a check that calls this with
+ * today's date is a check that passes for 28 days and then does not — which is
+ * the same as no check at all. `tests/proxy/behaviour.test.mjs` pins 31 March.
+ */
+function auditMonthKeys(months, from) {
+  var now = from || new Date();
+  var year = now.getUTCFullYear();
+  var month = now.getUTCMonth();
+  var keys = [];
   for (var i = 0; i < Math.min(months, 24); i++) {
-    var key = Utilities.formatDate(cursor, 'UTC', 'yyyy-MM');
-    var rows = readFolderDocs(root, ['audit', key]);
+    keys.push(year + '-' + (month < 9 ? '0' : '') + (month + 1));
+    month -= 1;
+    if (month < 0) { month = 11; year -= 1; }
+  }
+  return keys;
+}
+
+/**
+ * Audit entries, newest month first, walking back from today.
+ *
+ * **Stage 2b and 2c together, 1.5.0.** The old version called
+ * `readFolderDocs(root, ['audit', key])` once per month, and that resolves the
+ * path from the root every time — two DriveApp lookups to re-find a folder the
+ * loop had already found on its previous pass — and then spent its own listing
+ * and its own batched read per month. So a three-month read was six round
+ * trips and a 24-month CSV export was forty-eight, of which half were
+ * re-walking `root → audit`.
+ *
+ * Det 752's 7 Dec 2026 diagnostics measured the cost from the outside: six
+ * `audit` round trips of 16.1, 19.2, 19.9, 23.2, 25.1 and **39.0 s** — the
+ * slowest round trip in the file, against a 60 s client timeout, for a *three*
+ * month read. The Activity panel asks for twelve and the CSV export for
+ * twenty-four.
+ *
+ * Now: one enumeration of `audit`'s children, which also answers which months
+ * exist, then one `readDocsInFolders_` across all of them. Flat in the number
+ * of months rather than linear — the same two round trips for three months or
+ * twenty-four — and a detachment's empty months cost nothing at all instead of
+ * a full lookup-and-list each.
+ *
+ * Order is preserved: months are visited newest first and a month's entries are
+ * pushed together, exactly as before. Nothing here sorts within a month, and
+ * nothing did before either — `js/views/admin.js` takes the first 60 rows as
+ * they arrive and `recent()` sorts its own.
+ */
+function readAudit(root, months) {
+  var home = findFolder(root, ['audit']);
+  if (!home) return [];
+
+  // One enumeration, serving two purposes: the folder ids to read, and the
+  // answer to "which months exist", which is what lets an empty month cost
+  // nothing rather than a lookup and a listing.
+  var byMonth = {};
+  var children = home.getFolders();
+  while (children.hasNext()) {
+    var child = children.next();
+    byMonth[child.getName()] = child.getId();
+  }
+
+  var keys = auditMonthKeys(months);
+  var wanted = [];
+  for (var k = 0; k < keys.length; k++) {
+    if (byMonth[keys[k]]) wanted.push(byMonth[keys[k]]);
+  }
+  if (!wanted.length) return [];
+
+  var grouped = readDocsInFolders_(wanted);
+  var out = [];
+  for (var w = 0; w < wanted.length; w++) {
+    var rows = grouped[wanted[w]] || [];
     for (var j = 0; j < rows.length; j++) out.push(rows[j]);
-    cursor.setMonth(cursor.getMonth() - 1);
   }
   return out;
 }
@@ -2363,12 +2560,42 @@ function readAudit(root, months) {
  *
  * Counted across every space, because an overview that silently omits the
  * restricted spaces tells a commander their detachment is quieter than it is.
+ *
+ * **1.5.0 adds the four counts proxy mode never had**, and the reason they
+ * matter is not the Home screen. `db.stats()` in `js/storage/index.js` has
+ * always returned `responses`, `students`, `instructors` and `admins`; this
+ * returned none of them, so every one came back `undefined` in proxy mode —
+ * and because `JSON.stringify` drops an undefined value, a diagnostics file
+ * from a detachment simply had no such field. The beta is counted as a testing
+ * tier and the diagnostics file is that tier's assertion mechanism, so these
+ * were a hole in the harness: on 23 Nov 2026, with a request open at Det 752,
+ * two diagnostics files could not establish whether a single cadet had
+ * responded, and inferring it from round-trip latency failed because Apps
+ * Script variance (median 6.5 s, fastest 1.2 s, slowest 60.8 s) swamps the
+ * document-count signal.
+ *
+ * **`responses` is counted, never read.** `countDocsInFolders_` lists names and
+ * stops — about 500 ms for a whole listing against ~67 ms per document body —
+ * so the count costs one listing per chunk of twenty folders no matter how much
+ * feedback a term holds. That is the only reason this is affordable on a screen
+ * every staff member loads.
+ *
+ * **The three population counts are of literal roles, not effective ones.**
+ * `db.stats()` tests `roles.includes('instructor')`, and these match it
+ * deliberately: the two modes must mean the same thing or a figure cannot be
+ * compared across a backend change. It also makes the more useful count. Cadre
+ * and commanders inherit instructor access through `effectiveRoles` without
+ * holding the role, so an effective count would say how many accounts can read
+ * feedback, while this says how many were explicitly marked as instructors —
+ * which is the step a detachment has to perform by hand after an import, and
+ * the one Det 752's install guide never told anybody to do.
  */
 function readStats(root) {
   var spaces = Object.keys(SPACE_FOLDERS);
   var total = 0;
   var open = 0;
   var forms = 0;
+  var responseFolders = [];
   for (var s = 0; s < spaces.length; s++) {
     var requests = readFolderDocs(root, spacePath(spaces[s], 'requests'));
     for (var i = 0; i < requests.length; i++) {
@@ -2376,8 +2603,49 @@ function readStats(root) {
       if (!requests[i].status || requests[i].status === 'open') open++;
     }
     forms += readFolderDocs(root, spacePath(spaces[s], 'forms')).length;
+
+    // One folder per request that has ever been answered, gathered here and
+    // counted in a single listing below rather than one listing per space.
+    var answers = findFolder(root, spacePath(spaces[s], 'responses'));
+    if (answers) {
+      var subs = answers.getFolders();
+      while (subs.hasNext()) responseFolders.push(subs.next().getId());
+    }
   }
-  return { requests: total, openRequests: open, forms: forms, accounts: readRoster(root).length };
+
+  var responses = 0;
+  if (responseFolders.length) {
+    var counts = countDocsInFolders_(responseFolders);
+    for (var f = 0; f < responseFolders.length; f++) {
+      responses += counts[responseFolders[f]] || 0;
+    }
+  }
+
+  var roster = readRoster(root);
+  var students = 0;
+  var instructors = 0;
+  var admins = 0;
+  for (var u = 0; u < roster.length; u++) {
+    var user = roster[u];
+    if (user.active === false) continue;
+    var held = user.roles || [];
+    for (var h = 0; h < held.length; h++) {
+      if (held[h] === 'student') students++;
+      else if (held[h] === 'instructor') instructors++;
+      else if (held[h] === 'admin') admins++;
+    }
+  }
+
+  return {
+    requests: total,
+    openRequests: open,
+    forms: forms,
+    accounts: roster.length,
+    responses: responses,
+    students: students,
+    instructors: instructors,
+    admins: admins
+  };
 }
 
 /* ------------------------------------------------------------------ *

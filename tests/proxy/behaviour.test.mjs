@@ -1593,5 +1593,388 @@ check('peopleSummary is refused to a cadet, like every staff action', () => {
   if (out.ok) throw new Error('a cadet was given the staff summary');
 });
 
+/* ------------------------------------------------------------------ *
+ * the two dates the server never read — 1.5.0
+ *
+ * The editor has offered an open date and a due date since v4, and the server
+ * read neither. The client hid both cases from the cadet's list, so the gap was
+ * invisible: an instructor who set a due date believing it stopped submissions
+ * was simply wrong, and nothing in the app or the tests said so.
+ * ------------------------------------------------------------------ */
+
+const inDays = (days) => new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+
+check('a request past its due date refuses submissions', () => {
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_late.json', {
+    id: 'req_late', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], dueAt: inDays(-1),
+  });
+  const out = proxy.post({ action: 'submit', idToken: as('cadet'), requestId: 'req_late', answers: { q1: 7 } });
+  if (out.ok) throw new Error('a request whose deadline had passed accepted a submission');
+  if (!/deadline/i.test(out.error)) throw new Error(out.error);
+});
+
+check('the deadline refusal reads as a whole thought, because the cadet sees it raw', () => {
+  // `js/views/student.js` renders a failed submit as
+  // `Could not submit: ${err.message}` in a toast — no wrapper, no heading, no
+  // retry affordance. The same constraint the answered-request refusal was
+  // written to in 1.4, and the same test shape.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_late.json', {
+    id: 'req_late', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], dueAt: inDays(-1),
+  });
+  const message = proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_late', answers: {},
+  }).error;
+  if (!/\.$/.test(message)) throw new Error(`does not end in a full stop: ${message}`);
+  if (message.split('.').filter((part) => part.trim()).length < 2) {
+    throw new Error(`states the refusal but not what to do instead: ${message}`);
+  }
+  if (/\b1\.[0-9]|version|update|upgrade/i.test(message)) {
+    throw new Error(`names a version, and this string outlives the release: ${message}`);
+  }
+});
+
+check('a due date still ahead accepts submissions', () => {
+  // The half that makes the check above mean something: enforcement that
+  // refused everything would pass a one-sided test.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_soon.json', {
+    id: 'req_soon', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], dueAt: inDays(7),
+  });
+  const out = proxy.post({ action: 'submit', idToken: as('cadet'), requestId: 'req_soon', answers: { q1: 7 } });
+  if (!out.ok) throw new Error(`a request inside its deadline was refused: ${out.error}`);
+});
+
+check('a request with no due date is unaffected', () => {
+  // Most of Det 752's requests are this. Enforcement must not invent a deadline
+  // for a request that never had one.
+  const proxy = detachment();
+  const out = proxy.post({ action: 'submit', idToken: as('cadet'), requestId: 'req_shared', answers: { q1: 7 } });
+  if (!out.ok) throw new Error(`a request with no due date was refused: ${out.error}`);
+});
+
+check('an unparseable due date leaves the request answerable', () => {
+  // Deliberate: a request nobody can date-check should stay answerable rather
+  // than become quietly unanswerable, which is the failure an instructor could
+  // not diagnose and could not fix from any screen.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_odd.json', {
+    id: 'req_odd', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], dueAt: 'whenever',
+  });
+  const out = proxy.post({ action: 'submit', idToken: as('cadet'), requestId: 'req_odd', answers: { q1: 7 } });
+  if (!out.ok) throw new Error(`a request with an unreadable due date was refused: ${out.error}`);
+});
+
+check('a request dated to open later refuses submissions too', () => {
+  // The mirror of the above, and the same hole. `opensLater` already existed
+  // for the notification path; the submit path never called it.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_early.json', {
+    id: 'req_early', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], opensAt: inDays(7),
+  });
+  const out = proxy.post({ action: 'submit', idToken: as('cadet'), requestId: 'req_early', answers: { q1: 7 } });
+  if (out.ok) throw new Error('a request that has not opened yet accepted a submission');
+  if (!/not opened/i.test(out.error)) throw new Error(out.error);
+});
+
+/* ------------------------------------------------------------------ *
+ * the audit read — 1.5.0
+ * ------------------------------------------------------------------ */
+
+/** The `yyyy-MM` key for `n` months before this UTC month. */
+function monthsBack(n) {
+  const now = new Date();
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - n, 1));
+  return d.toISOString().slice(0, 7);
+}
+
+/** Seeds `count` audit entries into each of the last `months` month folders. */
+function seedAudit(proxy, months, count = 3) {
+  let total = 0;
+  for (let m = 0; m < months; m++) {
+    const key = monthsBack(m);
+    for (let i = 0; i < count; i++) {
+      proxy.root.put(['audit', key], `aud_${key}_${i}.json`, {
+        id: `aud_${key}_${i}`, action: 'response.deleted', at: `${key}-15T12:00:00.000Z`,
+        actor: { username: 'admin' }, summary: 'x', severe: true,
+      });
+      total++;
+    }
+  }
+  return total;
+}
+
+check('the month walk does not repeat a month, on any day of the month', () => {
+  // The bug this replaced, and the reason it needs a fixed date: stepping back
+  // with `cursor.setMonth(cursor.getMonth() - 1)` from 31 March lands on 31
+  // February, which Date normalises to 3 March. So the walk read March twice
+  // and never reached January — every March entry appeared twice in the log,
+  // and the oldest month asked for was silently missing. It happens on three
+  // days a month and on none of the others, which is why this pins the date
+  // instead of using today's.
+  const proxy = detachment();
+  const keys = proxy.sandbox.auditMonthKeys(3, new Date(Date.UTC(2027, 2, 31, 12)));
+  const expected = ['2027-03', '2027-02', '2027-01'];
+  if (keys.join(',') !== expected.join(',')) {
+    throw new Error(`asked for three months from 31 March and got ${keys.join(', ')}`);
+  }
+  // And the general property, over every month boundary in a year.
+  for (let m = 0; m < 12; m++) {
+    const walk = proxy.sandbox.auditMonthKeys(13, new Date(Date.UTC(2027, m, 31, 12)));
+    if (new Set(walk).size !== 13) {
+      throw new Error(`a month repeats walking back from month ${m + 1}: ${walk.join(', ')}`);
+    }
+  }
+});
+
+check('the audit read returns every entry in the window exactly once', () => {
+  const proxy = detachment();
+  const total = seedAudit(proxy, 3, 4);
+  const out = proxy.post({ action: 'audit', idToken: as('admin'), months: 3 });
+  if (!out.ok) throw new Error(out.error);
+  if (out.entries.length !== total) {
+    throw new Error(`seeded ${total} entries and read back ${out.entries.length}`);
+  }
+  const ids = new Set(out.entries.map((e) => e.id));
+  if (ids.size !== total) throw new Error('an entry came back more than once');
+});
+
+check('the audit read is newest month first', () => {
+  const proxy = detachment();
+  seedAudit(proxy, 3, 1);
+  const out = proxy.post({ action: 'audit', idToken: as('admin'), months: 3 });
+  const months = out.entries.map((e) => e.at.slice(0, 7));
+  const sorted = [...months].sort().reverse();
+  if (months.join(',') !== sorted.join(',')) {
+    throw new Error(`months came back as ${months.join(', ')}`);
+  }
+});
+
+check('a window wider than the history costs nothing for the empty months', () => {
+  // Every month with no folder used to cost a full path walk plus a listing.
+  // Det 752 asks for twelve on the Activity panel and twenty-four on the CSV
+  // export, against three months of history.
+  const proxy = detachment();
+  seedAudit(proxy, 1, 2);
+  resetOps();
+  const three = proxy.post({ action: 'audit', idToken: as('admin'), months: 3 });
+  const narrow = { ops: ops(), batches: net().batches };
+  resetOps();
+  const twentyFour = proxy.post({ action: 'audit', idToken: as('admin'), months: 24 });
+  const wide = { ops: ops(), batches: net().batches };
+
+  if (three.entries.length !== 2 || twentyFour.entries.length !== 2) {
+    throw new Error('the fixture did not read back, so this measures nothing');
+  }
+  if (wide.ops > narrow.ops || wide.batches > narrow.batches) {
+    throw new Error(`24 months cost ${wide.ops} calls and ${wide.batches} round trips against `
+      + `${narrow.ops} and ${narrow.batches} for 3 — an empty month is being visited`);
+  }
+});
+
+check('the audit window is still capped at twenty-four months', () => {
+  const proxy = detachment();
+  if (proxy.sandbox.auditMonthKeys(500).length !== 24) {
+    throw new Error('the cap on how far back a caller can ask has gone');
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * what a roster edit says it did — 1.5.0
+ * ------------------------------------------------------------------ */
+
+/** The one audit entry a roster edit wrote, from the store. */
+function lastAudit(proxy) {
+  const rows = Object.entries(proxy.root.snapshot())
+    .filter(([path]) => path.startsWith('audit/'))
+    .map(([, doc]) => doc);
+  return rows[rows.length - 1] || null;
+}
+
+check('changing the sign-in email says so, and names both addresses', () => {
+  // Carried over from 1.4.2. The client used to write "Changed the sign-in
+  // email for X to Y" and the server's describe said only "Updated X"; removing
+  // the client's duplicate write was right and took the sentence with it. The
+  // address is what the account matches on at sign-in, so this is the one roster
+  // edit that can hand an account to a different person.
+  const proxy = detachment();
+  const target = proxy.root.read(['users'], 'users.json').users
+    .find((u) => u.username === 'instructor');
+  const out = proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: target.id,
+    patch: { email: 'someone.else@x.edu' },
+  });
+  if (!out.ok) throw new Error(out.error);
+
+  const entry = lastAudit(proxy);
+  if (!entry) throw new Error('no audit entry was written at all');
+  if (!/sign-in email/i.test(entry.summary)) {
+    throw new Error(`the log does not say an email changed: "${entry.summary}"`);
+  }
+  if (!entry.summary.includes('someone.else@x.edu')) {
+    throw new Error(`the new address is not named: "${entry.summary}"`);
+  }
+  if (!entry.summary.includes('instructor@x.edu')) {
+    throw new Error(`the old address is not named, so the row cannot be read on its own: `
+      + `"${entry.summary}"`);
+  }
+  if (!entry.severe) throw new Error('an edit that changes who can sign in is not marked severe');
+});
+
+check('an email change is still account.updated, so no client label is missing', () => {
+  // A new action id would need a label in AUDIT_LABELS and an entry in
+  // SERVER_RECORDED_AUDIT, both client-side and both on their own release
+  // schedule — and between the paste and the client release the viewer would
+  // render the row that matters most as a raw dotted identifier. That is
+  // exactly the defect the account.roles.changed label was added to fix.
+  const proxy = detachment();
+  const target = proxy.root.read(['users'], 'users.json').users
+    .find((u) => u.username === 'instructor');
+  proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: target.id,
+    patch: { email: 'new@x.edu' },
+  });
+  const entry = lastAudit(proxy);
+  if (entry.action !== 'account.updated') {
+    throw new Error(`a new action id (${entry.action}) needs a client label shipped first`);
+  }
+});
+
+check('deactivating an account says which way it went', () => {
+  const proxy = detachment();
+  const target = proxy.root.read(['users'], 'users.json').users
+    .find((u) => u.username === 'instructor');
+  proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: target.id, patch: { active: false },
+  });
+  const off = lastAudit(proxy);
+  if (!/deactivated/i.test(off.summary)) throw new Error(`"${off.summary}"`);
+  if (!off.severe) throw new Error('denying sign-in is not marked severe');
+
+  proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: target.id, patch: { active: true },
+  });
+  const on = lastAudit(proxy);
+  if (!/reactivated/i.test(on.summary)) throw new Error(`"${on.summary}"`);
+});
+
+check('an ordinary edit names the fields it touched', () => {
+  const proxy = detachment();
+  const target = proxy.root.read(['users'], 'users.json').users
+    .find((u) => u.username === 'instructor');
+  proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: target.id,
+    patch: { name: 'A Different Name', section: 'B' },
+  });
+  const entry = lastAudit(proxy);
+  if (!/name/.test(entry.summary) || !/section/.test(entry.summary)) {
+    throw new Error(`"${entry.summary}" does not say what changed`);
+  }
+  if (entry.severe) throw new Error('a name correction is not severe');
+});
+
+check('an edit that changed nothing says that, rather than looking like one that did', () => {
+  const proxy = detachment();
+  const target = proxy.root.read(['users'], 'users.json').users
+    .find((u) => u.username === 'instructor');
+  proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: target.id,
+    patch: { name: target.name },
+  });
+  const entry = lastAudit(proxy);
+  if (!/no roster field changed/i.test(entry.summary)) {
+    throw new Error(`"${entry.summary}"`);
+  }
+});
+
+check('a role change is still reported as a role change, not as a field list', () => {
+  // The branch above it must keep winning: roles have their own action id, their
+  // own client label, and their own severity.
+  const proxy = detachment();
+  const target = proxy.root.read(['users'], 'users.json').users
+    .find((u) => u.username === 'instructor');
+  proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: target.id,
+    patch: { roles: ['instructor', 'cadre'] },
+  });
+  const entry = lastAudit(proxy);
+  if (entry.action !== 'account.roles.changed') throw new Error(entry.action);
+});
+
+/* ------------------------------------------------------------------ *
+ * the counts proxy mode never had — 1.5.0
+ * ------------------------------------------------------------------ */
+
+check('the overview answers every count db.stats() answers', () => {
+  // `js/storage/index.js` db.stats() has always returned responses, students,
+  // instructors and admins; readStats returned none of them, so each came back
+  // undefined in proxy mode — and `JSON.stringify` drops an undefined value, so
+  // a diagnostics file simply had no such field and nothing could tell a field
+  // nobody asked for from a field the server declined to send.
+  const proxy = detachment();
+  const out = proxy.post({ action: 'overview', idToken: as('admin') });
+  if (!out.ok) throw new Error(out.error);
+  for (const key of ['requests', 'openRequests', 'forms', 'accounts',
+    'responses', 'students', 'instructors', 'admins']) {
+    if (out.stats[key] === undefined) {
+      throw new Error(`the overview does not answer ${key}, so no diagnostics file can`);
+    }
+  }
+});
+
+check('the response count counts answers in every space', () => {
+  // Counted across every space for the same reason the request count is: an
+  // overview that omits the restricted spaces tells a commander their
+  // detachment is quieter than it is.
+  const proxy = detachment();
+  proxy.root.put(['responses', 'req_shared'], 'a.json', { id: 'res_a', requestId: 'req_shared' });
+  proxy.root.put(['responses', 'req_shared'], 'b.json', { id: 'res_b', requestId: 'req_shared' });
+  proxy.root.put(['cadre', 'responses', 'req_cadre'], 'c.json', { id: 'res_c', requestId: 'req_cadre' });
+  proxy.root.put(['commander', 'responses', 'req_commander'], 'd.json', { id: 'res_d' });
+  const out = proxy.post({ action: 'overview', idToken: as('admin') });
+  if (out.stats.responses !== 4) {
+    throw new Error(`four answers across three spaces counted as ${out.stats.responses}`);
+  }
+});
+
+check('the response count ignores the roll-up index, which is not an answer', () => {
+  const proxy = detachment();
+  proxy.root.put(['responses', 'req_shared'], 'a.json', { id: 'res_a' });
+  proxy.root.put(['responses'], '_counts.json', { total: 99, byRequest: {} });
+  const out = proxy.post({ action: 'overview', idToken: as('admin') });
+  if (out.stats.responses !== 1) {
+    throw new Error(`counted ${out.stats.responses} where one answer and one index exist`);
+  }
+});
+
+check('the population counts are of literal roles, and exclude the deactivated', () => {
+  // Matching db.stats(), which tests `roles.includes('instructor')`. The two
+  // modes have to mean the same thing or the figure cannot be compared across a
+  // backend change — and the literal count is the more useful one anyway: cadre
+  // and commanders inherit instructor access without holding the role, so this
+  // says how many accounts were explicitly marked as instructors, which is the
+  // step a detachment performs by hand after an import.
+  const proxy = detachment([
+    account('upper', 'upper@x.edu', ['student', 'instructor']),
+    account('gone', 'gone@x.edu', ['student'], { active: false }),
+  ]);
+  const stats = proxy.post({ action: 'overview', idToken: as('admin') }).stats;
+  // cadet + upper, with `gone` deactivated and not counted.
+  if (stats.students !== 2) throw new Error(`students: ${stats.students}`);
+  // instructor + upper. NOT cadre or commander, who only inherit it.
+  if (stats.instructors !== 2) throw new Error(`instructors: ${stats.instructors}`);
+  if (stats.admins !== 1) throw new Error(`admins: ${stats.admins}`);
+  // `accounts` is the roster headcount and keeps counting everybody on it,
+  // including the deactivated — it answers "how long is the roster", which is
+  // what the 7 Dec duplicate-accounts question needed.
+  if (stats.accounts !== 7) throw new Error(`accounts: ${stats.accounts}`);
+});
+
 console.log(failures ? `\n${failures} behaviour check(s) failed.` : '\nAll proxy behaviour checks passed.');
 process.exit(failures ? 1 : 0);

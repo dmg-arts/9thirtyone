@@ -439,6 +439,63 @@ check('nothing keeps a second copy of the request timeout', () => {
 
 
 /* ------------------------------------------------------------------ *
+ * admin-only actions, and the one the sign-in path used to call
+ * ------------------------------------------------------------------ */
+
+const AUTH = readFileSync(new URL('../../js/auth.js', import.meta.url), 'utf8');
+
+check('the sign-in path calls no admin-only action', () => {
+  // Deleted 10 Dec 2026, and pinned here so it cannot come back by accident.
+  //
+  // `signInWithGoogle` used to sync the roster's display name from Google:
+  // `updateAccount(account.id, { name: profile.name })`, fired whenever the
+  // two differed. It had never run in proxy mode, because `accountUpdate` is
+  // admin-only — a cadet patching their own record is refused by role however
+  // the client is written. The reasoning for removing it rather than fixing it
+  // is in js/auth.js, at the point it used to occupy.
+  //
+  // What this defends is the rule rather than that one call: an action the
+  // server reserves for administrators must not be reachable from the sign-in
+  // path, because the person on that path has no session yet and may hold no
+  // role at all. Getting it wrong is silent — the write is refused, the
+  // refusal is swallowed, and the feature simply never happens.
+  const adminOnly = [];
+  for (const [, name, roles] of ACTIONS_BLOCK.matchAll(/^\s{2}([a-zA-Z]+):\s*\[([^\]]*)\]/gm)) {
+    const held = roles.split(',').map((r) => r.trim().replace(/'/g, '')).filter(Boolean);
+    if (held.length === 1 && held[0] === 'admin') adminOnly.push(name);
+  }
+  if (!adminOnly.length) throw new Error('no admin-only actions found, so this proves nothing');
+
+  // The client names these by the function it calls, not by the action id.
+  const byClientName = {
+    accountCreate: 'createAccount',
+    accountUpdate: 'updateAccount',
+    accountDelete: 'deleteAccount',
+    rollover: 'applyRollover',
+  };
+
+  // Everything from the start of signInWithGoogle to the startSession that
+  // ends it: the window in which there is no session and no role.
+  const from = AUTH.indexOf('export async function signInWithGoogle');
+  if (from === -1) throw new Error('signInWithGoogle has been renamed');
+  const session = AUTH.indexOf('startSession(account,', from);
+  if (session === -1) throw new Error('signInWithGoogle no longer starts a session');
+  const path = AUTH.slice(from, session);
+
+  for (const action of adminOnly) {
+    const fn = byClientName[action];
+    if (!fn) continue;
+    // `createAccount` is legitimate: the direct-mode bootstrap claims a folder
+    // with nobody on the roster, so there is no roster to be refused by.
+    if (fn === 'createAccount') continue;
+    if (new RegExp(`\\b${fn}\\s*\\(`).test(path)) {
+      throw new Error(`signInWithGoogle calls ${fn}(), and ${action} is admin-only — `
+        + 'the write is refused and the refusal is swallowed');
+    }
+  }
+});
+
+/* ------------------------------------------------------------------ *
  * frozen releases
  * ------------------------------------------------------------------ */
 

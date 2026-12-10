@@ -345,11 +345,40 @@ export async function signInWithGoogle(profile, requiredRole = null, rawToken = 
     throw refusal;
   }
 
-  // Keep the roster's display name in step with Google's, so a married name or
-  // a corrected spelling does not need an admin edit.
-  if (profile.name && profile.name !== account.name) {
-    updateAccount(account.id, { name: profile.name }).catch(() => {});
-  }
+  // DELETED 10 Dec 2026: the roster display name is NOT synced from Google.
+  //
+  // What used to be here wrote `{ name: profile.name }` back to the roster
+  // whenever Google's name differed, so "a married name or a corrected
+  // spelling does not need an admin edit". It had never once run in proxy
+  // mode — which is the only mode anybody uses — for two separate reasons:
+  // this point is before `startSession`, so `token()` threw on a null ID
+  // token and the `.catch(() => {})` ate it; and `ACTIONS.accountUpdate` is
+  // `['admin']`, so a cadet patching their own record is refused by role
+  // whatever the client does.
+  //
+  // It is gone rather than fixed, because fixing it would have been actively
+  // harmful here:
+  //
+  //   - **It would rewrite the convention, not correct a typo.** The roster is
+  //     kept as `Surname, Firstname` and Google supplies `Firstname Surname`,
+  //     so the names differ for essentially every imported account. The sync
+  //     would convert them one at a time, in whatever order people happened to
+  //     sign in, in a column the staff screens sort by.
+  //   - **It put a locked write to the shared `users.json` on the first
+  //     sign-in path.** Exactly the pattern rejected for `lastSeen`, and worse
+  //     than that note assumed: because nearly every name differs, a join wave
+  //     fires one locked read-modify-write per cadet at once, and
+  //     `waitLock(20000)` would start answering "the roster is busy" at a
+  //     cadet's first ever sign-in. The activity marker store exists precisely
+  //     to avoid this shape.
+  //   - **It made the display name self-set.** Names are administrator-chosen
+  //     today and staff read them; and ~50 `account.updated` audit entries
+  //     would land in the store whose growth is already an open question.
+  //
+  // The supported path for a wrong name is a database administrator editing
+  // the roster: one person, one correction. If this is ever wanted back, the
+  // defensible version reports the mismatch to the person and leaves the
+  // decision with an administrator — it does not write.
 
   startSession(account, { idToken: rawToken, idTokenExp: profile.exp });
   return account;

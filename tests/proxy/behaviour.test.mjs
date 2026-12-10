@@ -1976,5 +1976,232 @@ check('the population counts are of literal roles, and exclude the deactivated',
   if (stats.accounts !== 7) throw new Error(`accounts: ${stats.accounts}`);
 });
 
+/* ------------------------------------------------------------------ *
+ * submit-time screening (stage 4), accepted here ahead of the client
+ *
+ * The server half ships first and inert, the `peopleSummary` way. What these
+ * checks are really defending is the distinction between a response that was
+ * screened and found clean and a response that predates screening — because
+ * the plan's own note says there is no safe backfill, so if those two ever
+ * become indistinguishable the historical data cannot be recovered.
+ * ------------------------------------------------------------------ */
+
+const storedResponse = (proxy, requestId) => Object.entries(proxy.root.snapshot())
+  .find(([k]) => k.startsWith(`responses/${requestId}/`))[1];
+
+check('a screened submission stores the categories it matched and how many answers matched', () => {
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_shared',
+    answers: { q1: 5, q2: 'it was fine' },
+    flags: { v: 1, categories: ['hazing', 'integrity'], answers: 2 },
+  });
+  if (!out.ok) throw new Error(out.error);
+  const stored = storedResponse(proxy, 'req_shared');
+  if (!stored.flags) throw new Error('the screening result was dropped');
+  if (stored.flags.categories.join(',') !== 'hazing,integrity') {
+    throw new Error(`categories: ${JSON.stringify(stored.flags.categories)}`);
+  }
+  if (stored.flags.answers !== 2) throw new Error(`answers: ${stored.flags.answers}`);
+  if (stored.flags.v !== 1) throw new Error('no schema marker on the flags');
+});
+
+check('a clean screened response stores an EMPTY flags object, not no flags', () => {
+  // The whole point. `{categories: [], answers: 0}` means "screened, clean";
+  // a missing `flags` means "written before screening existed, read the body
+  // the old way". Lazy analysis has to tell them apart or it goes blind on
+  // every response written before stage 4, which is all of them today.
+  const proxy = detachment();
+  proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_shared',
+    answers: { q1: 5 },
+    flags: { v: 1, categories: [], answers: 0 },
+  });
+  const stored = storedResponse(proxy, 'req_shared');
+  if (!('flags' in stored)) throw new Error('a clean screening result stored nothing');
+  if (stored.flags.categories.length !== 0) throw new Error('categories were invented');
+  if (stored.flags.answers !== 0) throw new Error(`answers: ${stored.flags.answers}`);
+});
+
+check('a client that does not screen stores no flags field at all', () => {
+  const proxy = detachment();
+  proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_shared', answers: { q1: 5 },
+  });
+  const stored = storedResponse(proxy, 'req_shared');
+  if ('flags' in stored) throw new Error('an unscreened response claims to have been screened');
+});
+
+check('a flags value that is not an object is treated as no screening, not as clean', () => {
+  // A client sending `flags: true` or `flags: "clean"` is a client that is
+  // wrong about something. Recording it as a clean screen would be a silent
+  // false negative on the one field a disclosure depends on.
+  for (const value of [true, 'clean', 7, [], null]) {
+    const proxy = detachment();
+    proxy.post({
+      action: 'submit', idToken: as('cadet'), requestId: 'req_shared',
+      answers: { q1: 5 }, flags: value,
+    });
+    const stored = storedResponse(proxy, 'req_shared');
+    // An array is an object, so it is accepted and sanitised to empty — which
+    // is the right answer for `[]` only because `categories` is then absent.
+    if (Array.isArray(value)) {
+      if (stored.flags.categories.length) throw new Error('an array produced categories');
+      continue;
+    }
+    if ('flags' in stored) throw new Error(`flags: ${JSON.stringify(value)} was stored as a screen`);
+  }
+});
+
+check('nothing a client puts in flags can reach the record as text', () => {
+  // The contract is categories and a count. A client sending excerpts — which
+  // is what `screenText` actually returns — must not get them stored, because
+  // the excerpt is the cadet's own words and the point of screening at submit
+  // is that the text does not travel.
+  const proxy = detachment();
+  proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_shared',
+    answers: { q1: 5 },
+    flags: {
+      v: 1, categories: ['hazing'], answers: 1,
+      matches: [{ matched: 'hazed', excerpt: 'I was hazed by my flight commander' }],
+      note: 'Conduct that degrades a cadet',
+    },
+  });
+  const stored = storedResponse(proxy, 'req_shared');
+  if (JSON.stringify(stored.flags).includes('hazed by')) {
+    throw new Error('an excerpt was stored inside the flags');
+  }
+  if ('matches' in stored.flags || 'note' in stored.flags) {
+    throw new Error(`the flags were spread, not named: ${JSON.stringify(stored.flags)}`);
+  }
+});
+
+check('flags are capped and deduplicated, and a nonsense count becomes zero', () => {
+  const proxy = detachment();
+  const many = [];
+  for (let i = 0; i < 60; i++) many.push(`cat${i}`);
+  proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_shared',
+    answers: { q1: 5 },
+    flags: {
+      categories: ['hazing', 'hazing', 'not a valid id!', '', ...many],
+      answers: 'lots',
+    },
+  });
+  const flags = storedResponse(proxy, 'req_shared').flags;
+  if (flags.categories.filter((c) => c === 'hazing').length !== 1) {
+    throw new Error('a repeated category was stored twice');
+  }
+  if (flags.categories.some((c) => c.includes(' '))) throw new Error('an invalid id was stored');
+  if (flags.categories.length > 20) throw new Error(`${flags.categories.length} categories stored`);
+  if (flags.answers !== 0) throw new Error(`answers: ${flags.answers}`);
+});
+
+/* ------------------------------------------------------------------ *
+ * account usage — the read half
+ *
+ * The write lands at the identity gate in the same paste. These checks are
+ * about the read being answerable at all, and about the three states a client
+ * has to tell apart being genuinely distinguishable.
+ * ------------------------------------------------------------------ */
+
+const seeMarker = (proxy, id) => proxy.root.put(['activity', 'seen'], `${id}.json`, {});
+
+check('the roster reply is unchanged unless activity is asked for', () => {
+  const proxy = detachment();
+  seeMarker(proxy, 'usr_cadet');
+  const out = proxy.post({ action: 'roster', idToken: as('commander') });
+  if (!out.ok) throw new Error(out.error);
+  if ('activity' in out) throw new Error('activity was volunteered to a client that did not ask');
+});
+
+check('a commander asking for activity gets the accounts that have ever been used', () => {
+  const proxy = detachment();
+  seeMarker(proxy, 'usr_cadet');
+  seeMarker(proxy, 'usr_cadre');
+  const out = proxy.post({ action: 'roster', idToken: as('commander'), activity: true });
+  if (!out.activity) throw new Error('no activity block');
+  if (out.activity.known !== true || out.activity.visible !== true) {
+    throw new Error(JSON.stringify(out.activity));
+  }
+  if (out.activity.seen.slice().sort().join(',') !== 'usr_cadet,usr_cadre') {
+    throw new Error(`seen: ${JSON.stringify(out.activity.seen)}`);
+  }
+  // And the join the client will do actually works against the roster it was
+  // handed in the same reply: five of the seven accounts have never signed in.
+  const never = out.users.filter((u) => !out.activity.seen.includes(u.id));
+  if (never.length !== out.users.length - 2) throw new Error(`never: ${never.length}`);
+});
+
+check('an instructor is told the server knows, and that this is not theirs to see', () => {
+  // `visible: false` rather than silence. A missing block has to keep meaning
+  // exactly one thing — "this server predates the feature" — or the client
+  // cannot tell a role refusal from an unpasted detachment.
+  const proxy = detachment();
+  seeMarker(proxy, 'usr_cadet');
+  const out = proxy.post({ action: 'roster', idToken: as('instructor'), activity: true });
+  if (!out.activity) throw new Error('an instructor got no activity block at all');
+  if (out.activity.known !== true) throw new Error('known was not asserted');
+  if (out.activity.visible !== false) throw new Error('an instructor was shown the list');
+  if ('seen' in out.activity) throw new Error('the ids were sent anyway');
+});
+
+check('cadre see it, because cadre are who run onboarding', () => {
+  const proxy = detachment();
+  const out = proxy.post({ action: 'roster', idToken: as('cadre'), activity: true });
+  if (out.activity.visible !== true) throw new Error('cadre were refused');
+});
+
+check('no activity folder yet reads as nobody seen, never as unsupported', () => {
+  // Before the first stamp lands there is no folder. That has to answer
+  // "nobody has signed in", with `known: true`, rather than looking like a
+  // server that cannot answer — otherwise the client shows a blank where it
+  // should show the whole roster as outstanding.
+  const proxy = detachment();
+  const out = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
+  if (out.activity.known !== true) throw new Error('an empty store read as unsupported');
+  if (out.activity.seen.length !== 0) throw new Error('markers appeared from nowhere');
+});
+
+check('a marker must be named <id>.json, which is the contract with the write', () => {
+  // The shared listing returns records only, so a write that created a bare
+  // `activity/seen/usr_cadet` would be invisible: every account would read as
+  // never signed in and nothing would error. This check is here so the write
+  // in the same paste cannot get the name wrong quietly.
+  const proxy = detachment();
+  proxy.root.path(['activity', 'seen']);
+  proxy.root.put(['activity', 'seen'], 'usr_cadet', {});
+  const bare = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
+  if (bare.activity.seen.length !== 0) {
+    throw new Error('a bare marker was read, so the listing contract is not what this assumes');
+  }
+  seeMarker(proxy, 'usr_cadet');
+  const proper = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
+  if (proper.activity.seen.join(',') !== 'usr_cadet') throw new Error('the record name was not read');
+});
+
+check('a marker whose name is not an account id is ignored', () => {
+  const proxy = detachment();
+  proxy.root.put(['activity', 'seen'], '_notes.json', {});
+  seeMarker(proxy, 'usr_cadet');
+  const out = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
+  if (out.activity.seen.join(',') !== 'usr_cadet') {
+    throw new Error(`seen: ${JSON.stringify(out.activity.seen)}`);
+  }
+});
+
+check('the marker list never carries anything but ids', () => {
+  // The store exists because a dateless marker has no timing to correlate
+  // against a response timestamp. If a later write ever puts a body in one,
+  // this read must not start carrying it.
+  const proxy = detachment();
+  proxy.root.put(['activity', 'seen'], 'usr_cadet.json', { at: '2026-12-10T14:02:00.000Z' });
+  const out = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
+  if (JSON.stringify(out.activity).includes('2026-12-10')) {
+    throw new Error('a marker body reached the reply');
+  }
+});
+
 console.log(failures ? `\n${failures} behaviour check(s) failed.` : '\nAll proxy behaviour checks passed.');
 process.exit(failures ? 1 : 0);

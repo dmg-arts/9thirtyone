@@ -502,8 +502,10 @@ check('the overview costs the same whether a term holds ten answers or four hund
   // real regression through: adding the response count took `overview` from 12
   // round trips to 13 and from 17 Apps Script calls to 25, flat in answers the
   // whole way. Flatness is the growth shape; it says nothing about the level.
-  // Stages 2b and 2c applied to `readStats` brought it to 3 round trips, below
-  // the deployed 1.4.0's 12.
+  // Stages 2b and 2c applied to `readStats` brought it below the deployed
+  // 1.4.0's 12. It measures 4 here and the ceiling is 4: the figure of 3 this
+  // comment used to quote was from the six-request profile run, not from this
+  // check, and a ceiling has to be justified by the thing that enforces it.
   //
   // Twenty requests here, so the ceiling is a claim about a term's worth of
   // folders and not about today: one listing and one batched read across every
@@ -516,6 +518,85 @@ check('the overview costs the same whether a term holds ten answers or four hund
   }
   console.log(`       overview: ${light.batches} round trips and ${light.calls} outbound calls at `
     + `20 answers, ${heavy.batches} and ${heavy.calls} at 400`);
+});
+
+check('asking who has signed in costs one listing, whatever the roster size', () => {
+  // The account-usage read. Two things to hold here, and the second is the one
+  // that matters: the cost must not grow with the roster, and the plain roster
+  // read — which is also a sign-in-shaped action — must not get more expensive
+  // for clients that never ask.
+  const measure = (cadets, activity) => {
+    const proxy = detachment(cadets);
+    // Everyone has signed in, which is the expensive end: the listing returns
+    // a name per account.
+    for (let i = 0; i < cadets; i++) {
+      proxy.root.put(['activity', 'seen'], `usr_${cadet(i)}.json`, {});
+    }
+    proxy.post({ action: 'roster', idToken: as('commander'), activity: true });  // warm the token cache
+    resetOps();
+    const body = { action: 'roster', idToken: as('commander') };
+    if (activity) body.activity = true;
+    const out = proxy.post(body);
+    if (!out.ok) throw new Error(out.error);
+    return { ops: ops(), ...net() };
+  };
+
+  const plain = measure(45, false);
+  const small = measure(45, true);
+  const large = measure(450, true);
+
+  if (plain.batches !== 0 || plain.calls !== 0) {
+    throw new Error(`the plain roster read now spends ${plain.batches} REST round trips — `
+      + 'it is a sign-in-shaped action and asking for activity is supposed to be opt-in');
+  }
+  if (large.batches !== small.batches) {
+    throw new Error(`round trips grew with the roster: ${small.batches} at 45 accounts -> `
+      + `${large.batches} at 450 — the marker names are being read as documents`);
+  }
+  if (small.batches > 1) {
+    throw new Error(`${small.batches} round trips to answer who has signed in, budget 1 — `
+      + 'the whole point of a marker store is that the names are the answer');
+  }
+  if (small.ops > plain.ops + 2) {
+    throw new Error(`${small.ops - plain.ops} Apps Script calls added, budget 2 — that is the `
+      + 'two-segment path lookup to activity/seen and nothing else');
+  }
+  console.log(`       who-has-signed-in: +${small.ops - plain.ops} Apps Script calls and `
+    + `${small.batches} REST round trip at 45 accounts, ${large.batches} at 450`);
+});
+
+check('screening a submission does not make the submission cost more', () => {
+  // Stage 4 posts flags with the answers. It must not cost a round trip, and
+  // above all it must not lengthen the submit critical section, which is what
+  // decides how many cadets can submit at once.
+  const bare = (() => {
+    const proxy = detachment();
+    submit(proxy, cadet(0));
+    resetOps();
+    submit(proxy, cadet(1));
+    return { ops: ops(), locked: proxy.lockedOps[proxy.lockedOps.length - 1] };
+  })();
+
+  const screened = (() => {
+    const proxy = detachment();
+    submit(proxy, cadet(0));
+    resetOps();
+    proxy.post({
+      action: 'submit', idToken: as(cadet(1)), requestId: 'req_llab', formId: 'form_1',
+      answers: { q1: 7 },
+      flags: { v: 1, categories: ['hazing', 'integrity'], answers: 2 },
+    });
+    return { ops: ops(), locked: proxy.lockedOps[proxy.lockedOps.length - 1] };
+  })();
+
+  if (screened.ops !== bare.ops) {
+    throw new Error(`a screened submission costs ${screened.ops} against ${bare.ops} — `
+      + 'accepting flags is supposed to be free');
+  }
+  if (screened.locked !== bare.locked) {
+    throw new Error(`the critical section grew from ${bare.locked} to ${screened.locked} `
+      + 'operations — every cadet in the detachment serialises behind it');
+  }
 });
 
 console.log(failures

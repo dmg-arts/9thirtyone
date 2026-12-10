@@ -81,7 +81,7 @@ var PROXY_VERSION = '1.5.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = '3efaa3e1';
+var BUILD = '64b5e507';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
@@ -457,7 +457,12 @@ function doPost(e) {
       return json({ ok: true, summary: readPeopleSummary(root, account, body.spaces) });
     }
     if (body.action === 'roster') {
-      return json({ ok: true, users: readRoster(root) });
+      // `activity` is opt-in and inert until the 1.6 client asks for it. The
+      // marker store it reads is written at the identity gate — see
+      // readSeenAccounts for why existence is the whole record.
+      var rosterReply = { ok: true, users: readRoster(root) };
+      if (body.activity === true) rosterReply.activity = readActivity(root, account);
+      return json(rosterReply);
     }
     if (body.action === 'audit') {
       return json({ ok: true, entries: readAudit(root, Number(body.months) || 6) });
@@ -2165,17 +2170,21 @@ function locateRequest(root, requestId) {
  */
 
 /**
- * Counts the records in many folders without reading any of them.
+ * Lists the record names in many folders without reading any of them.
  *
  * The same OR-query `readDocsInFolders_` uses, stopping after the listing.
- * A count needs names, not bodies, and the bodies are the expensive part —
- * about 67 ms per document against roughly 500 ms for a whole listing. This is
- * what lets `peopleSummary` answer in a couple of round trips where `people`
- * takes sixteen.
+ * Names are cheap and bodies are not — about 67 ms per document against
+ * roughly 500 ms for a whole listing — which is what lets `peopleSummary`
+ * answer in a couple of round trips where `people` takes sixteen.
  *
- * Returns `{ folderId: n }`, absent rather than zero for an empty folder.
+ * Returns `{ folderId: [name, ...] }`, absent rather than empty for a folder
+ * with nothing in it.
+ *
+ * Two callers want two different things from one query, so the query lives
+ * here once: `countDocsInFolders_` wants the lengths, and `readSeenAccounts`
+ * wants the names themselves, because there the name *is* the record.
  */
-function countDocsInFolders_(folderIds) {
+function listNamesInFolders_(folderIds) {
   var out = {};
   if (!folderIds || !folderIds.length) return out;
   var token = ScriptApp.getOAuthToken();
@@ -2199,7 +2208,7 @@ function countDocsInFolders_(folderIds) {
         muteHttpExceptions: true
       });
       if (res.getResponseCode() !== 200) {
-        throw new Error('Drive count failed (' + res.getResponseCode() + ')');
+        throw new Error('Drive listing failed (' + res.getResponseCode() + ')');
       }
       var body = JSON.parse(res.getContentText());
       var rows = body.files || [];
@@ -2208,11 +2217,21 @@ function countDocsInFolders_(folderIds) {
         if (name.indexOf('_') === 0 || name.slice(-5) !== '.json') continue;
         var owner = (rows[i].parents && rows[i].parents[0]) || '';
         if (!owner) continue;
-        out[owner] = (out[owner] || 0) + 1;
+        if (!out[owner]) out[owner] = [];
+        out[owner].push(name);
       }
       page = body.nextPageToken || '';
     } while (page && guard++ < 50);
   }
+  return out;
+}
+
+/** The same listing, as counts. Returns `{ folderId: n }`. */
+function countDocsInFolders_(folderIds) {
+  var names = listNamesInFolders_(folderIds);
+  var out = {};
+  var keys = Object.keys(names);
+  for (var i = 0; i < keys.length; i++) out[keys[i]] = names[keys[i]].length;
   return out;
 }
 
@@ -2462,6 +2481,95 @@ function readAllResponses(root, account) {
 function readRoster(root) {
   var doc = readJson(root, ['users'], 'users.json');
   return (doc && doc.users) || [];
+}
+
+/**
+ * Which accounts have ever been used, as a list of account ids.
+ *
+ * The store is one empty document per account — `activity/seen/<id>.json` —
+ * and its *existence* is the entire fact. No date inside it, no count, nothing
+ * worth opening. That shape is doing four things at once:
+ *
+ *   - **No contention.** One file per person, so there is no document two
+ *     people can clobber and no lock is needed on the write. A `lastSeen`
+ *     field on the shared `users.json` would put ~50 writes through
+ *     `withRoster` during a join wave, and a cadet whose first ever sign-in
+ *     waited 20 s for the roster lock would be told "the roster is busy" at
+ *     the worst available moment.
+ *   - **It never grows.** Bounded by roster size rather than by usage or by
+ *     time: ~50 documents forever, and ~50 writes over the life of the
+ *     detachment, because after the first sign-in the marker already exists.
+ *     The month-foldered version considered first grew with every month of
+ *     use, which is the shape that made the audit read slow.
+ *   - **The read is one listing with no bodies.** The question is "who has
+ *     never signed in", which is an absence across all of history — the one
+ *     shape a time-ordered log is worst at answering. Here it is a `files.list`
+ *     subtracted from the roster, and it costs the same in year three as in
+ *     week one.
+ *   - **There is no timing to correlate.** A dated store would be the first
+ *     thing this app recorded about when a named cadet was present, beside
+ *     response timestamps. Dateless, it says "this account has been used" and
+ *     nothing else. The time axis the commander's question actually needs is
+ *     already in the receipts.
+ *
+ * **The marker is named `<id>.json`, and that is a contract with the write.**
+ * One listing implementation serves this and the document counts, and it
+ * returns records only — `listNamesInFolders_` drops any name that does not end
+ * in `.json`, the same way it drops `_counts.json`. So a write that created a
+ * bare `activity/seen/usr_x` would be invisible here, every account would read
+ * as never seen, and nothing would error. `tests/proxy/behaviour.test.mjs`
+ * pins the convention for exactly that reason.
+ */
+function readSeenAccounts(root) {
+  var folder = findFolder(root, ['activity', 'seen']);
+  if (!folder) return [];
+  var byFolder = listNamesInFolders_([folder.getId()]);
+  var names = byFolder[folder.getId()] || [];
+  var out = [];
+  for (var i = 0; i < names.length; i++) {
+    var id = String(names[i]).replace(/\.json$/, '');
+    if (ID_PATTERN.test(id)) out.push(id);
+  }
+  return out;
+}
+
+/**
+ * The account-usage answer, shaped so that nothing it omits is ambiguous.
+ *
+ * Three states have to be distinguishable by a client, and two of them look
+ * identical if the only signal is a missing field — the mistake `scale.accounts`
+ * and `build` both made:
+ *
+ *   - this server does not do this at all  ->  no `activity` key in the reply
+ *   - it does, and you may not see it      ->  `{known: true, visible: false}`
+ *   - it does, and here it is              ->  `{known: true, visible: true, seen: [...]}`
+ *
+ * **Cadre and above**, per the request behind it: the commander and the cadre
+ * run onboarding, and a database administrator maintains the roster. An
+ * instructor gets `visible: false` rather than silence, so the client can tell
+ * "not for you" from "ask again after the paste". The roles overlap completely
+ * at Det 752, so this only bites at a larger detachment.
+ *
+ * **Opt-in**, because `roster` is also a sign-in-shaped action. Asking for it
+ * adds one round trip; not asking leaves the sign-in path exactly as cheap as
+ * it was. It rides `roster` rather than becoming an action of its own so that
+ * the screens which need both halves — the roster count and the Completion
+ * split between "never signed in" and "signed in, did not respond" — get them
+ * in one call instead of two.
+ *
+ * **It must never reach the diagnostics file or the anonymised export.** A
+ * listing of `activity/seen/` is a list of account ids, which is exactly why
+ * receipt listings are banned from that file. Checked when this was written:
+ * `js/diagnostics.js` excludes the roster by construction and
+ * `js/export-anon.js` touches responses only, so neither has a path in. Both
+ * have tests that seed a value and search the serialised text for it; keep it
+ * that way.
+ */
+function readActivity(root, account) {
+  if (!hasAnyRole(account, ['cadre', 'commander', 'admin'])) {
+    return { known: true, visible: false };
+  }
+  return { known: true, visible: true, seen: readSeenAccounts(root) };
 }
 
 /**
@@ -2735,7 +2843,7 @@ function hasReceipt(root, space, requestId, username) {
  */
 function buildResponse(body, request, account) {
   var anonymous = request.anonymous !== false;
-  return {
+  var record = {
     schemaVersion: Number(body.schemaVersion) || 4,
     id: 'res_' + Utilities.getUuid().replace(/-/g, '').slice(0, 14),
     requestId: request.id,
@@ -2753,6 +2861,14 @@ function buildResponse(body, request, account) {
     submittedAt: new Date().toISOString(),
     viaProxy: true
   };
+
+  // Stage 4's screening result, if this client screens. Assigned here rather
+  // than named in the literal above, because the field has to be *absent* when
+  // the client sent nothing — see sanitizeFlags.
+  var flags = sanitizeFlags(body.flags);
+  if (flags) record.flags = flags;
+
+  return record;
 }
 
 /**
@@ -2775,6 +2891,65 @@ function sanitizeAnswers(answers) {
     else if (typeof value === 'boolean') clean[key] = value;
   }
   return clean;
+}
+
+/**
+ * Accepts the submit-time screening result, and refuses to interpret it.
+ *
+ * Stage 4 screens a cadet's answers in their own browser at submit and sends
+ * the categories it matched plus how many answers matched. Never the text,
+ * never an excerpt, never a term. This stores that and nothing else.
+ *
+ * **Absence is a value here, which is why the caller assigns the field
+ * conditionally.** A stored record with no `flags` means "written before
+ * screening existed, screen the body the old way". A record carrying
+ * `{v: 1, categories: [], answers: 0}` means "screened, and clean". If those
+ * two were indistinguishable, lazy analysis would go blind on exactly the
+ * historical data a disclosure is most likely to sit in, and there is no safe
+ * backfill: screening server-side would mean the lexicon in this file, and
+ * screening client-side would mean a write action letting one account set
+ * flags on a response it does not own — which hands the subject of a complaint
+ * the means to clear the flag that stops them deleting it.
+ *
+ * Returning null for "the client said nothing" rather than an empty object is
+ * the whole mechanism. Leaving `flags: undefined` in the literal would produce
+ * the same bytes today, because JSON.stringify drops undefined — and that
+ * implicit drop is what hid `scale.accounts` in every proxy response for six
+ * weeks and `build` for a day. It is not relied on again.
+ *
+ * **Category ids are pattern-checked, not checked against the lexicon.**
+ * Carrying SAFETY_CATEGORIES here would mean maintaining it in two places,
+ * which this file already refuses to do for form validation. An id the screens
+ * do not recognise is stored and ignored; a client that invents one has
+ * achieved nothing.
+ *
+ * **A cadet can forge this, and that is acceptable.** The only account that can
+ * send flags for a piece of text is the one writing it, and a cadet who wants
+ * their disclosure unread can simply not write it. The guarantee worth holding
+ * is the other direction: nobody can set flags on somebody else's response,
+ * because this runs only on the submit path and only from the author.
+ */
+function sanitizeFlags(flags) {
+  if (!flags || typeof flags !== 'object') return null;
+
+  var categories = [];
+  var listed = flags.categories;
+  var already = {};
+  // The lexicon carries seven categories; the cap is headroom, not a limit
+  // anybody should reach, and it is here because this is caller-supplied.
+  if (listed && typeof listed.length === 'number') {
+    for (var i = 0; i < listed.length && categories.length < 20; i++) {
+      var id = String(listed[i] || '');
+      if (!ID_PATTERN.test(id) || already[id]) continue;
+      already[id] = true;
+      categories.push(id);
+    }
+  }
+
+  var answers = Math.floor(Number(flags.answers));
+  if (!isFinite(answers) || answers < 0) answers = 0;
+
+  return { v: 1, categories: categories, answers: Math.min(answers, 200) };
 }
 
 /* ------------------------------------------------------------------ *

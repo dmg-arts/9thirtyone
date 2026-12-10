@@ -565,6 +565,116 @@ check('asking who has signed in costs one listing, whatever the roster size', ()
     + `${small.batches} REST round trip at 45 accounts, ${large.batches} at 450`);
 });
 
+check('altering one account costs the same at 45 accounts as at 450', () => {
+  // Added 10 Dec 2026, when the staging sitting started exercising account
+  // edits and this path turned out to have no ceiling at all.
+  //
+  // `accountUpdate` goes through `withRoster`, and `withRoster` takes
+  // **`LockService.getScriptLock()` — the same lock `submit` holds.** So an
+  // administrator changing somebody's class year is not a quiet edit off to
+  // one side: it occupies the single gate every cadet's submission queues
+  // behind, and what it costs there is paid in refused submissions rather
+  // than in a slow screen.
+  //
+  // Two things to hold, and the second is the one that would bite. The whole
+  // roster is one document, so the Drive cost must not follow the number of
+  // people on it — and `withRoster` deep-clones every account *inside* the
+  // lock, which is exactly where a per-account cost would hide if one were
+  // ever introduced.
+  const measure = (cadets) => {
+    const proxy = detachment(cadets);
+    const target = proxy.post({ action: 'roster', idToken: as('admin') })
+      .users.find((user) => user.username === cadet(0));
+    proxy.post({ action: 'roster', idToken: as('admin') });  // warm the token cache
+    resetOps();
+    proxy.lockedOps.length = 0;
+    const out = proxy.post({
+      action: 'accountUpdate', idToken: as('admin'),
+      id: target.id, patch: { asClass: 'AS300' },
+    });
+    if (!out.ok) throw new Error(`the edit was refused: ${out.error}`);
+    return { ops: ops(), locked: proxy.lockedOps[proxy.lockedOps.length - 1] };
+  };
+
+  const small = measure(45);
+  const large = measure(450);
+
+  if (large.ops !== small.ops) {
+    throw new Error(`editing one account costs ${small.ops} operations at 45 accounts and `
+      + `${large.ops} at 450 — the roster is one document and is read and written once`);
+  }
+  if (large.locked !== small.locked) {
+    throw new Error(`the critical section grew with the roster: ${small.locked} operations at `
+      + `45 accounts -> ${large.locked} at 450, and every submitting cadet waits behind it`);
+  }
+  // Absolute as well as flat. A ceiling on the *difference* between two sizes
+  // goes green when both of them regress together, which is how a cost check
+  // ends up catching nothing.
+  if (small.ops > 16) {
+    throw new Error(`${small.ops} operations to edit one account, budget 16`);
+  }
+  if (small.locked > 13) {
+    throw new Error(`${small.locked} operations under the script lock to edit one account, `
+      + 'budget 13 — this is submit\'s own lock and submit holds it for eleven');
+  }
+  console.log(`       one account edit: ${small.ops} operations, ${small.locked} of them under `
+    + "submit's lock, flat from 45 to 450 accounts");
+});
+
+check('deleting an empty request costs the same whatever a term holds', () => {
+  // Added 10 Dec 2026, from a staging sitting where one `deleteRequest` took
+  // **24.5 s against the 60 s client timeout** — the slowest accepted call in
+  // the whole record — while a second delete in the same sitting took 5.9.
+  // Both succeeded, which under `removeRequest` means both held zero responses
+  // and so did identical work, making the fourfold spread Apps Script latency
+  // rather than a cost that grows. This check is what makes that reading
+  // something better than an assumption.
+  //
+  // The shape worth defending is flatness in **requests**, not responses: a
+  // request holding answers is refused outright, so the only delete that ever
+  // reaches the work is an empty one, and the quantity a detachment
+  // accumulates over a term is its request count. `locateRequest` probes a
+  // fixed list of spaces; the rest is three path walks, two folder trashes, a
+  // record removal and an audit append. None of it should know how long the
+  // catalogue is.
+  const measure = (requests) => {
+    const proxy = detachment(1);
+    for (let i = 0; i < requests; i++) {
+      proxy.root.put(['requests'], `req_${i}.json`, {
+        id: `req_${i}`, formId: 'form_1', title: `R${i}`, status: 'open',
+        asClass: 'AS200', anonymous: true, space: 'shared', assignedUsernames: [],
+      });
+    }
+    proxy.post({ action: 'catalog', idToken: as('cadre') });  // warm the token cache
+    resetOps();
+    proxy.lockedOps.length = 0;
+    const out = proxy.post({ action: 'deleteRequest', idToken: as('cadre'), requestId: 'req_0' });
+    if (!out.ok) throw new Error(`the delete was refused: ${out.error}`);
+    return { ops: ops(), locked: proxy.lockedOps.length };
+  };
+
+  const term = measure(5);
+  const year = measure(20);
+
+  if (year.ops !== term.ops) {
+    throw new Error(`deleting one request costs ${term.ops} operations in a term of five and `
+      + `${year.ops} in a term of twenty — something is walking the catalogue to find it`);
+  }
+  if (term.ops > 20) {
+    throw new Error(`${term.ops} operations to delete an empty request, budget 20`);
+  }
+  // Recorded because it is the useful half of the 24.5 s answer: a slow delete
+  // is slow on its own and holds nothing up. If this ever becomes non-zero,
+  // deletes start costing submissions and the budget above is the wrong
+  // instrument for it.
+  if (term.locked !== 0) {
+    throw new Error('deleting a request now takes the script lock — it used to hold nothing, '
+      + 'and every submitting cadet queues behind that lock');
+  }
+  console.log(`       one empty request deleted: ${term.ops} operations, flat from 5 requests to `
+    + '20, and no script lock held');
+});
+
 check('screening a submission does not make the submission cost more', () => {
   // Stage 4 posts flags with the answers. It must not cost a round trip, and
   // above all it must not lengthen the submit critical section, which is what
@@ -597,6 +707,19 @@ check('screening a submission does not make the submission cost more', () => {
     throw new Error(`the critical section grew from ${bare.locked} to ${screened.locked} `
       + 'operations — every cadet in the detachment serialises behind it');
   }
+  // Absolute as well as equal, added 10 Dec 2026. "The same as the other one"
+  // stays true while both of them get worse, and this project has already
+  // shipped a real regression straight through a flatness assertion. The
+  // ceilings are what make the two equalities above mean anything.
+  if (bare.ops > 18) {
+    throw new Error(`${bare.ops} operations to accept one submission, budget 18`);
+  }
+  if (bare.locked > 12) {
+    throw new Error(`${bare.locked} operations under the lock to accept one submission, `
+      + 'budget 12 — every cadet in the detachment serialises behind this');
+  }
+  console.log(`       one submission: ${bare.ops} operations, ${bare.locked} under the lock, `
+    + 'and screening adds neither');
 });
 
 console.log(failures

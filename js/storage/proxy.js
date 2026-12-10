@@ -277,7 +277,7 @@ export function warmProxy(url) {
  */
 export async function checkProxy(url) {
   const problem = validateProxyUrl(url);
-  if (problem) return { ok: false, error: problem };
+  if (problem) return { ok: false, reason: 'bad-url', error: problem };
 
   let response;
   const began = Date.now();
@@ -291,44 +291,75 @@ export async function checkProxy(url) {
     }
   } catch {
     recordTiming('health', Date.now() - began, false);
-    return { ok: false, error: 'Could not reach that address. Check the URL and the network.' };
+    return {
+      ok: false,
+      reason: 'no-answer',
+      error: 'Could not reach that address. Check the URL and the network.',
+    };
   }
   // Measured to here: the answer has arrived, and how it is judged below costs
   // nothing. This is the figure Settings reports, and pressing Save and test twice
   // is the cheapest way to see a cold start — the first is slow, the second is not.
   const ms = Date.now() - began;
-  recordTiming('health', ms, true);
+
+  /**
+   * Records the round trip once the verdict is known, and returns the verdict.
+   *
+   * **The recording moved below the judgement on 10 Dec 2026, and the reason is
+   * that the row was telling half the truth.** It used to fire here, on arrival,
+   * with `served: true` and no `accepted` — so a deployment that answered with
+   * Google's sign-in page produced `health ok: true, accepted: null`, which reads
+   * as a healthy check. A staging file carried exactly that beside
+   * `deployment.reachable: false`, and the pair looked like a contradiction when
+   * it was really two different questions.
+   *
+   * `ok` keeps its documented meaning — the address answered — and `accepted`
+   * takes the one it has everywhere else: the server said yes. `ms` is still
+   * measured to arrival, because judging a parsed body costs nothing and must not
+   * appear in the figure Settings reports.
+   */
+  const verdict = (result) => {
+    recordTiming('health', ms, true, result.ok === true);
+    return result;
+  };
 
   let body;
   try {
     body = JSON.parse(await response.text());
   } catch {
-    return {
+    return verdict({
       ok: false,
+      reason: 'not-json',
       error: 'That address answered, but not with a 9ThirtyOne proxy. If the deployment asks '
         + 'people to sign in, set its access to "Anyone" and deploy again.',
-    };
+    });
   }
 
   if (body.service === PROXY_SERVICE_LEGACY) {
     // The name it answered to before the rename. Recognised rather than
     // rejected so the message can say what to do instead of "not ours".
-    return {
+    return verdict({
       ok: false,
+      reason: 'legacy',
       error: 'That deployment is running an older version of the script, from before the app '
         + 'was renamed. Open the Apps Script editor, paste in the current Code.gs, and deploy '
         + 'a new version. The URL does not change.',
-    };
+    });
   }
   if (body.service !== PROXY_SERVICE) {
-    return { ok: false, error: 'That is a Google Apps Script, but not the 9ThirtyOne proxy.' };
+    return verdict({
+      ok: false,
+      reason: 'wrong-service',
+      error: 'That is a Google Apps Script, but not the 9ThirtyOne proxy.',
+    });
   }
   if (!body.configured) {
-    return {
+    return verdict({
       ok: false,
+      reason: 'not-configured',
       error: 'The proxy is deployed but not configured. In the Apps Script editor open '
         + 'Project Settings → Script Properties and add FOLDER_ID and CLIENT_ID, then Save.',
-    };
+    });
   }
   // `build` as well as `version`, and the omission mattered more than it looks.
   //
@@ -347,7 +378,9 @@ export async function checkProxy(url) {
   //
   // Safe to carry: a hash of a file that is public in the repository. It
   // addresses the deployment's *contents*, never the deployment.
-  return { ok: true, version: body.version, build: body.build || null, configured: true, ms };
+  return verdict({
+    ok: true, version: body.version, build: body.build || null, configured: true, ms,
+  });
 }
 
 /**

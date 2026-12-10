@@ -291,7 +291,23 @@ async function proxy() {
           configured: result.configured,
           ms: result.ms,
         }
-        : { reachable: false };
+        : {
+          reachable: false,
+          // **Which of six faults it was, added 10 Dec 2026.**
+          //
+          // `checkProxy` refuses for six distinct reasons and this block used to
+          // report all of them as one word, so the field read as "could not
+          // connect" when it also covers *answered perfectly, Script Properties
+          // missing* and *answered with Google's sign-in page*. A staging file on
+          // 10 Dec cost three exchanges to work out, and the answer was in the
+          // branch all along.
+          //
+          // Safe under this file's own contract: a closed set of failure-mode
+          // names. It says nothing about the URL, the detachment or any person —
+          // `tests/unit/diagnostics.test.mjs` holds the set closed, so a seventh
+          // branch has to be decided about rather than arriving as `null`.
+          reason: result.reason || null,
+        };
     }),
     summary,
     // Spacing without wall-clock: how far each call sat from the first one in

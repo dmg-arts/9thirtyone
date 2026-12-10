@@ -333,6 +333,88 @@ check('every field doGet returns is either carried or deliberately dropped', () 
   }
 });
 
+check('every way checkProxy can refuse names which one it was', () => {
+  // Added 10 Dec 2026, after `deployment.reachable: false` cost three exchanges
+  // to interpret. The field covered six different faults with one word, and two
+  // of them are not connection faults at all: an answer that was not JSON (the
+  // deployment asking people to sign in) and `!configured` (answered perfectly,
+  // Script Properties missing). The file even disproved the reading it invited —
+  // it carried `health ok: true, ms: 1537` beside `reachable: false`.
+  //
+  // Structural rather than descriptive, like the doGet check above: the claim is
+  // that **every** refusal branch has been decided about. A seventh branch added
+  // without a reason reports `null` and we are back to one word for two faults.
+  const client = read('js/storage/proxy.js');
+  const fn = client.slice(client.indexOf('export async function checkProxy'),
+    client.indexOf('export async function fetchBundle'));
+  if (!fn) throw new Error('cannot find checkProxy, so this check is vacuous');
+
+  const refusals = [...fn.matchAll(/ok:\s*false/g)];
+  if (refusals.length < 6) {
+    throw new Error(`checkProxy has ${refusals.length} refusal branches and this check `
+      + 'expects at least 6 — if one was removed, confirm the reasons below still match');
+  }
+
+  // Each `ok: false` must be followed by a `reason:` before the branch closes.
+  for (const match of refusals) {
+    const tail = fn.slice(match.index, match.index + 240);
+    if (!/reason:\s*'[a-z-]+'/.test(tail)) {
+      // Locate it by line, because the branches are near-identical in shape and
+      // a quoted fragment of one does not say which.
+      const line = client.slice(0, client.indexOf('export async function checkProxy') + match.index)
+        .split('\n').length;
+      throw new Error('a checkProxy refusal carries no `reason`, so the diagnostics file '
+        + `reports it as the same word as every other fault — js/storage/proxy.js:${line}`);
+    }
+  }
+
+  // The set is closed. These are the only names a file may carry, and each one
+  // is a failure mode rather than anything about the install.
+  const allowed = new Set([
+    'bad-url', 'no-answer', 'not-json', 'legacy', 'wrong-service', 'not-configured',
+  ]);
+  const used = new Set([...fn.matchAll(/reason:\s*'([a-z-]+)'/g)].map((m) => m[1]));
+  for (const name of used) {
+    if (!allowed.has(name)) {
+      throw new Error(`checkProxy reports reason '${name}', which this check does not know. `
+        + 'Add it here deliberately, and confirm it names a failure mode and never the '
+        + 'URL, the detachment or a person');
+    }
+  }
+  if (used.size !== refusals.length) {
+    throw new Error(`${refusals.length} refusal branches share ${used.size} distinct reasons — `
+      + 'two faults reporting one name is the defect this check exists to stop');
+  }
+
+  // And it has to reach the file, or it stops at the storage layer.
+  const source = read('js/diagnostics.js');
+  const block = source.slice(source.indexOf('deployment: await section'),
+    source.indexOf('summary,', source.indexOf('deployment: await section')));
+  if (!/reason:/.test(block)) {
+    throw new Error('checkProxy names the reason and the deployment block drops it, which is '
+      + 'the `scale.accounts` mistake again');
+  }
+});
+
+check('a health round trip says whether the answer was the proxy, not just the address', () => {
+  // The other half of the same fault. `recordTiming('health', ...)` used to fire
+  // on arrival with no `accepted`, so a sign-in page scored `ok: true,
+  // accepted: null` — indistinguishable from a healthy check. `ok` still means
+  // the address answered; `accepted` now means the answer was this proxy's.
+  const client = read('js/storage/proxy.js');
+  const fn = client.slice(client.indexOf('export async function checkProxy'),
+    client.indexOf('export async function fetchBundle'));
+  // The arrival-time call must not be the one that records a verdict-free row.
+  if (/recordTiming\('health', ms, true\)\s*;/.test(fn)) {
+    throw new Error('checkProxy records the health row before judging the body, so an answer '
+      + 'that is not this proxy still reads as an accepted round trip');
+  }
+  if (!/recordTiming\('health', ms, true, [^)]+\)/.test(fn)) {
+    throw new Error('the health row carries no `accepted`, so it cannot tell "the address '
+      + 'answered" from "the proxy answered"');
+  }
+});
+
 console.log(failures
   ? `\n${failures} diagnostics check(s) failed.`
   : '\nDiagnostics carry technical facts and nothing else.');

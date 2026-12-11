@@ -115,6 +115,15 @@ async function drawCreator(root, params, panel) {
         opensAt: request.opensAt || null,
         instructions: request.instructions || '',
         anonymous: request.anonymous !== false,
+        // Anonymity stops being editable the moment anybody could have
+        // answered, and the server refuses the change — so the checkbox has to
+        // say so rather than invite a click that comes back as an error.
+        // `alreadyOpen`'s rule, mirrored: for a record that already exists, no
+        // status counts as open.
+        issued: !request.status || request.status === 'open' || Boolean(request.notifiedAt),
+        // Cadre authored it in the shared space, so instructors read it and
+        // cadre change it. Server-stamped; never sent back.
+        cadreOwned: request.cadreOwned === true,
         audience: request.assignedUsernames?.length ? 'some' : 'all',
         assignedUsernames: request.assignedUsernames || [],
         questions: flattenQuestions(form),
@@ -137,6 +146,8 @@ async function drawCreator(root, params, panel) {
       opensAt: null,
       instructions: '',
       anonymous: true,
+      issued: false,
+      cadreOwned: false,
       audience: 'all',
       assignedUsernames: [],
       questions: [newQuestion('scale'), newQuestion('scale'), newQuestion('text')],
@@ -263,13 +274,20 @@ async function drawCreator(root, params, panel) {
       el('label', { class: 'check' },
         el('input', {
           type: 'checkbox', checked: draft.anonymous,
+          // Disabled rather than hidden: the state is the answer to "is this
+          // anonymous?", which someone reading an issued request still needs.
+          disabled: draft.issued,
           onchange: (e) => { draft.anonymous = e.target.checked; draw(); },
         }),
         el('span', {},
           el('span', { class: 'check__text' }, 'Keep responses anonymous'),
           el('span', { class: 'check__desc', style: { display: 'block' } },
-            'Cadets are signed in, so the app can check them off and stop a second submission — '
-            + 'but their name is written to a separate receipt file, never beside their answers.'))));
+            draft.issued
+              ? 'Fixed, now this request has been issued — it is a promise to everyone who '
+                + 'has already answered. Issue a new request to collect feedback the other way.'
+              : 'Cadets are signed in, so the app can check them off and stop a second '
+                + 'submission — but their name is written to a separate receipt file, never '
+                + 'beside their answers.'))));
   }
 
   function audienceCard() {
@@ -584,6 +602,25 @@ async function drawCreator(root, params, panel) {
       });
     }
 
+    // Cadre's work, opened by an instructor: everything to read it, nothing to
+    // change it. The server refuses the write either way — this is so nobody
+    // fills in a form and loses the work to a refusal at the end of it.
+    //
+    // Preview and Save as template stay: reading it and reusing its questions
+    // are the two things an instructor is meant to be able to do with it.
+    if (readOnlyForMe()) {
+      return el('div', {},
+        notice('info', 'Cadre created this, so it is read-only here',
+          el('p', {}, 'You can read it, preview it and reuse its questions as a template. '
+            + 'Ask a cadre member to change the request itself.')),
+        el('div', { class: 'row row--wrap row--end', style: { marginTop: 'var(--sp-5)' } },
+          el('span', { class: 'spacer' }),
+          el('button', { type: 'button', class: 'btn', onclick: saveAsTemplate },
+            icon('clipboard'), 'Save as template'),
+          el('button', { type: 'button', class: 'btn', onclick: preview },
+            icon('eye'), 'Preview')));
+    }
+
     return el('div', { class: 'row row--wrap row--end', style: { marginTop: 'var(--sp-5)' } },
       slot,
       el('span', { class: 'spacer' }),
@@ -593,6 +630,22 @@ async function drawCreator(root, params, panel) {
       el('button', { type: 'button', class: 'btn', onclick: () => save('draft') }, 'Save draft'),
       el('button', { type: 'button', class: 'btn btn--primary', onclick: () => save('open') },
         icon('send'), 'Issue to cadets'));
+  }
+
+  /**
+   * Whether this record is cadre's and this account is not.
+   *
+   * Mirrors the server rather than replacing it — `spaceChoicesFor` reads the
+   * held roles the same way, and someone who edits the page to get the buttons
+   * back gets a refusal from the proxy rather than a quiet overwrite.
+   *
+   * Held roles, not effective ones: cadre imply instructor, so an effective set
+   * would make every instructor look like cadre here.
+   */
+  function readOnlyForMe() {
+    if (!draft.cadreOwned) return false;
+    const roles = currentUser()?.roles || [];
+    return !(roles.includes(ROLES.cadre) || roles.includes(ROLES.commander));
   }
 
 

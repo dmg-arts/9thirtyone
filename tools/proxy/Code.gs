@@ -81,7 +81,7 @@ var PROXY_VERSION = '1.5.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = '64b5e507';
+var BUILD = 'bcc35148';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
@@ -873,6 +873,17 @@ function saveFormInSpace(root, account, form) {
   if (existing && !mayReach(account, existing.space)) {
     return fail('That form is not available to this account.');
   }
+  var formRefusal = refuseCadreOwned(existing && existing.form, account);
+  if (formRefusal) return formRefusal;
+
+  // Forms carry no creator at all — unlike a request, nothing here has ever
+  // stamped one — so this flag is the only ownership a form can have, and it
+  // is the role rather than the person, which is the only question being asked.
+  if ((existing && existing.form.cadreOwned === true) || authorsAsCadre(account)) {
+    form.cadreOwned = true;
+  } else {
+    delete form.cadreOwned;
+  }
 
   form.space = space;
   return writeRecordAt(root, spacePath(space, 'forms'), form, 'form_');
@@ -886,6 +897,9 @@ function removeForm(root, account, formId) {
   if (!mayReach(account, located.space)) {
     return fail('That form is not available to this account.');
   }
+  var cadreRefusal = refuseCadreOwned(located.form, account);
+  if (cadreRefusal) return cadreRefusal;
+
   return removeRecord(root, spacePath(located.space, 'forms'), formId);
 }
 
@@ -1092,6 +1106,50 @@ function saveRequestInSpace(root, account, request) {
   if (existing && !mayReach(account, existing.space)) {
     return fail('That feedback is not available to this account.');
   }
+  var cadreRefusal = refuseCadreOwned(existing && existing.request, account);
+  if (cadreRefusal) return cadreRefusal;
+
+  // Anonymity is a promise to the person answering, so it stops being editable
+  // the moment anybody could have answered — and `anonymous` was the one field
+  // in this function taken from the body unchecked, while `createdBy`,
+  // `notifiedAt` and the space were all guarded.
+  //
+  // What it cost: the editor renders a live "Keep responses anonymous" checkbox
+  // for an existing request, so an instructor could untick it on a request
+  // cadets had already answered. Stored responses were safe, because
+  // `buildResponse` decides per submission from the request as it stands — but
+  // every *later* submission was attributed, while a cadet whose tab had
+  // already loaded still saw the promise on screen. They would be identified
+  // having been told they would not be, and nothing would ever tell them.
+  //
+  // "Issued" is `alreadyOpen` or a `notifiedAt` stamp, both already in hand, so
+  // this costs no Drive operation. A request still in draft stays freely
+  // editable, which is where the choice belongs. Note `alreadyOpen` treats a
+  // record with no status as open: for an existing record that is the safe
+  // direction.
+  //
+  // Refused rather than silently carried forward, because an instructor who
+  // believes they changed it would otherwise go on believing it. The wording
+  // names no version — a converged client shows the same sentence — and reads
+  // as a whole thought, since `result.error` reaches the screen verbatim.
+  if (existing && (alreadyOpen(existing.request.status) || existing.request.notifiedAt)) {
+    var wasAnonymous = existing.request.anonymous !== false;
+    if ((request.anonymous !== false) !== wasAnonymous) {
+      return fail('Anonymity cannot be changed once a request has been issued, because it is a '
+        + 'promise to everyone who has already answered. Close this request and issue a new one '
+        + 'instead.');
+    }
+    request.anonymous = existing.request.anonymous;
+  }
+
+  // Stamped from the token, never accepted from the body — a client that could
+  // set this could lock the instructor team out of its own work, which is the
+  // same mistake `anonymous` above has just stopped being.
+  if ((existing && existing.request.cadreOwned === true) || authorsAsCadre(account)) {
+    request.cadreOwned = true;
+  } else {
+    delete request.cadreOwned;
+  }
 
   // Who issued it comes from the verified token, never from the body — the same
   // rule as the audit actor. A client that could name its own creator could file
@@ -1193,6 +1251,10 @@ function removeRequest(root, account, requestId) {
   if (!mayReach(account, located.space)) {
     return fail('That feedback is not available to this account.');
   }
+  // Delete is checked as well as edit. A rule that stopped an instructor
+  // changing cadre's request but let them remove it would protect nothing.
+  var cadreRefusal = refuseCadreOwned(located.request, account);
+  if (cadreRefusal) return cadreRefusal;
 
   // Counted before anything is trashed, and by listing names rather than reading
   // documents: "deleted a request" and "deleted a request holding forty answers"
@@ -2131,6 +2193,50 @@ function readResponses(root, account, requestId) {
 
 function mayReach(account, space) {
   return spacesFor(account).indexOf(space) !== -1;
+}
+
+/**
+ * Whether this account authors on cadre's behalf.
+ *
+ * `cadre` through `ROLE_IMPLIES`, so a commander satisfies it and an instructor
+ * does not. **`admin` deliberately does not either** — `SPACE_ACCESS` gives an
+ * administrator only the shared space, so they are a database role rather than
+ * a senior one, and nothing about holding it should let them rewrite a cadre
+ * member's work.
+ */
+function authorsAsCadre(account) {
+  return hasAnyRole(account, ['cadre']);
+}
+
+/**
+ * Refuses an instructor changing something cadre created.
+ *
+ * `SPACE_ACCESS` already keeps instructors out of the cadre space entirely, and
+ * that covers most of this. What it cannot express is the other case: cadre
+ * filing into the **shared** space on purpose, because every instructor should
+ * *see* it, while none of them should be able to change it. Space conflates
+ * visibility with the right to modify, so this is the one rule that has to be
+ * separate from reach.
+ *
+ * Instructors editing each other's work is left alone on purpose. They work as
+ * a team against shared objectives and hand things off, so creator-level
+ * ownership between them would be friction with nothing behind it. The line is
+ * the oversight relationship, not authorship.
+ *
+ * **Returns a refusal or null**, so a caller reads as
+ * `var refusal = refuseCadreOwned(...); if (refusal) return refusal;`
+ *
+ * Tested with `=== true` rather than for truthiness: a record written before
+ * this existed has no such field, and absence has to mean "not cadre's" —
+ * there is no way to recover who authored an old record, since forms carry no
+ * creator at all. A cadre member re-saving one stamps it, so the gap closes by
+ * use rather than by a migration.
+ */
+function refuseCadreOwned(record, account) {
+  if (!record || record.cadreOwned !== true) return null;
+  if (authorsAsCadre(account)) return null;
+  return fail('This was created by cadre, so instructors can read it but not change it. '
+    + 'Ask a cadre member to make the change.');
 }
 
 /**

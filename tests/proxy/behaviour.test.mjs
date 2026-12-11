@@ -582,6 +582,246 @@ check('the subject defaults to whoever issued it', () => {
   if (stored.subject !== 'cadre') throw new Error(`subject is ${stored.subject}`);
 });
 
+/*
+ * Cadre authorship in the shared space, added 11 Dec 2026.
+ *
+ * `SPACE_ACCESS` keeps instructors out of the cadre space altogether, which
+ * covers most of what "instructors cannot change cadre's work" means. The case
+ * it cannot express is cadre filing into the **shared** space deliberately,
+ * because every instructor should see it while none should be able to change
+ * it: space decides visibility and the right to modify together.
+ *
+ * Instructors editing each other's work is deliberately untouched — they work
+ * as a team and hand things off — so every check below contrasts the oversight
+ * boundary with instructor-to-instructor freedom rather than asserting
+ * ownership in general.
+ */
+check('cadre filing into the shared space is read-only for an instructor', () => {
+  const proxy = detachment();
+  const saved = proxy.post({
+    action: 'saveRequest', idToken: as('cadre'),
+    request: { id: 'req_cadre_shared', formId: 'form_1', space: 'shared', status: 'draft' },
+  });
+  if (!saved.ok) throw new Error(`cadre could not file into the shared space: ${saved.error}`);
+  if (proxy.root.read(['requests'], 'req_cadre_shared.json').cadreOwned !== true) {
+    throw new Error('a cadre member filed a shared request and it was not marked as theirs');
+  }
+
+  // Visible: the whole point of filing it in the shared space.
+  const seen = proxy.post({ action: 'catalog', idToken: as('instructor') });
+  if (!JSON.stringify(seen).includes('req_cadre_shared')) {
+    throw new Error('an instructor cannot see a shared request cadre filed for them');
+  }
+
+  const edit = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_cadre_shared', formId: 'form_1', space: 'shared', title: 'rewritten' },
+  });
+  if (edit.ok) throw new Error('an instructor rewrote a request cadre created');
+  if (proxy.root.read(['requests'], 'req_cadre_shared.json').title === 'rewritten') {
+    throw new Error('the edit was refused and written anyway');
+  }
+
+  // Delete is checked too: a rule that stopped the edit and allowed the
+  // removal would protect nothing.
+  const gone = proxy.post({
+    action: 'deleteRequest', idToken: as('instructor'), requestId: 'req_cadre_shared',
+  });
+  if (gone.ok) throw new Error('an instructor deleted a request cadre created');
+  if (!proxy.root.read(['requests'], 'req_cadre_shared.json')) {
+    throw new Error('the delete was refused and happened anyway');
+  }
+
+  // And cadre can still change their own.
+  const own = proxy.post({
+    action: 'saveRequest', idToken: as('cadre'),
+    request: { id: 'req_cadre_shared', formId: 'form_1', space: 'shared', title: 'revised' },
+  });
+  if (!own.ok) throw new Error(`cadre could not edit their own request: ${own.error}`);
+});
+
+check('a commander may change what cadre created, an administrator may not', () => {
+  // Two role facts in one check. `ROLE_IMPLIES` makes commander imply cadre, so
+  // a commander satisfies the rule without being listed. `admin` must not:
+  // SPACE_ACCESS gives an administrator the shared space only, so it is a
+  // database role rather than a senior one, and holding it should not carry the
+  // right to rewrite a cadre member's work.
+  const proxy = detachment();
+  proxy.post({
+    action: 'saveRequest', idToken: as('cadre'),
+    request: { id: 'req_owned', formId: 'form_1', space: 'shared', status: 'draft' },
+  });
+
+  const byCommander = proxy.post({
+    action: 'saveRequest', idToken: as('commander'),
+    request: { id: 'req_owned', formId: 'form_1', space: 'shared', title: 'by commander' },
+  });
+  if (!byCommander.ok) throw new Error(`a commander was refused: ${byCommander.error}`);
+
+  const byAdmin = proxy.post({
+    action: 'saveRequest', idToken: as('admin'),
+    request: { id: 'req_owned', formId: 'form_1', space: 'shared', title: 'by admin' },
+  });
+  if (byAdmin.ok) throw new Error('an administrator rewrote a request cadre created');
+});
+
+check('a client cannot claim cadre ownership for itself', () => {
+  // The `anonymous` mistake, not repeated: a flag that governs who may write
+  // must never be accepted from the body. A client that could set this would
+  // lock the instructor team out of its own work.
+  const proxy = detachment();
+  proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_claimed', formId: 'form_1', space: 'shared', cadreOwned: true },
+  });
+  const stored = proxy.root.read(['requests'], 'req_claimed.json');
+  if (stored.cadreOwned === true) {
+    throw new Error('an instructor marked its own request as cadre-owned');
+  }
+
+  // And the team can still work on it, which is the thing being protected.
+  const other = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_claimed', formId: 'form_1', space: 'shared', title: 'handed off' },
+  });
+  if (!other.ok) throw new Error(`an instructor was locked out of team work: ${other.error}`);
+});
+
+check('a cadre form in the shared space cannot be edited or deleted by an instructor', () => {
+  // Forms matter more than requests here, because a form carries no creator at
+  // all — nothing has ever stamped one — so this flag is the only ownership a
+  // form can have. And `removeForm` has no dependency check either, so without
+  // this an instructor could delete the form a cadre request renders from.
+  const proxy = detachment();
+  const made = proxy.post({
+    action: 'saveForm', idToken: as('cadre'),
+    form: { id: 'form_cadre', name: 'Cadre form', space: 'shared', sections: [] },
+  });
+  if (!made.ok) throw new Error(`cadre could not save a shared form: ${made.error}`);
+  if (proxy.root.read(['forms'], 'form_cadre.json').cadreOwned !== true) {
+    throw new Error('a cadre form was not marked as theirs');
+  }
+
+  const edit = proxy.post({
+    action: 'saveForm', idToken: as('instructor'),
+    form: { id: 'form_cadre', name: 'rewritten', space: 'shared', sections: [] },
+  });
+  if (edit.ok) throw new Error('an instructor rewrote a form cadre created');
+
+  const gone = proxy.post({ action: 'deleteForm', idToken: as('instructor'), formId: 'form_cadre' });
+  if (gone.ok) throw new Error('an instructor deleted a form cadre created');
+  if (!proxy.root.read(['forms'], 'form_cadre.json')) {
+    throw new Error('the delete was refused and happened anyway');
+  }
+});
+
+check('a record written before the rule stays editable, and a cadre save adopts it', () => {
+  // Absence has to mean "not cadre's". There is no way to recover who authored
+  // an old record — forms carry no creator, and a request's `createdBy` is a
+  // username whose roles may since have changed — so the alternative to this is
+  // a migration that guesses. The gap closes by use instead: the next cadre
+  // save stamps it.
+  const proxy = detachment();
+  const before = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_shared', formId: 'form_1', space: 'shared', title: 'still editable' },
+  });
+  if (!before.ok) throw new Error(`a pre-existing shared request was locked: ${before.error}`);
+
+  proxy.post({
+    action: 'saveRequest', idToken: as('cadre'),
+    request: { id: 'req_shared', formId: 'form_1', space: 'shared', title: 'adopted' },
+  });
+  if (proxy.root.read(['requests'], 'req_shared.json').cadreOwned !== true) {
+    throw new Error('a cadre save did not adopt an unmarked record');
+  }
+  const after = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_shared', formId: 'form_1', space: 'shared', title: 'too late' },
+  });
+  if (after.ok) throw new Error('the record was adopted and an instructor could still write it');
+});
+
+/*
+ * Anonymity, which was a body field with no guard until 11 Dec 2026.
+ *
+ * The editor renders a live "Keep responses anonymous" checkbox for an existing
+ * request, so an instructor could untick it on a request cadets had already
+ * answered. Stored responses were never at risk — `buildResponse` decides per
+ * submission — but every later submission was attributed while a cadet whose
+ * tab had already loaded still saw the promise on screen.
+ */
+check('anonymity cannot be changed once a request has been issued', () => {
+  const proxy = detachment();   // req_shared is seeded status: 'open'
+  const out = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_shared', formId: 'form_1', space: 'shared', anonymous: false },
+  });
+  if (out.ok) throw new Error('anonymity was switched off on a request cadets could answer');
+  if (!/anonymity cannot be changed/i.test(out.error || '')) {
+    throw new Error(`refused for the wrong reason: ${out.error}`);
+  }
+  if (proxy.root.read(['requests'], 'req_shared.json').anonymous !== true) {
+    throw new Error('the change was refused and written anyway');
+  }
+});
+
+check('anonymity is still free to change while a request is a draft', () => {
+  // The choice has to live somewhere, and a draft is where it belongs: nobody
+  // can have answered yet.
+  const proxy = detachment();
+  proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_draft', formId: 'form_1', space: 'shared', status: 'draft', anonymous: true },
+  });
+  const out = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_draft', formId: 'form_1', space: 'shared', status: 'draft', anonymous: false },
+  });
+  if (!out.ok) throw new Error(`a draft could not be changed: ${out.error}`);
+  if (proxy.root.read(['requests'], 'req_draft.json').anonymous !== false) {
+    throw new Error('the draft change was accepted and not written');
+  }
+});
+
+check('omitting the anonymity field cannot flip an attributed request to anonymous', () => {
+  // `anonymous !== false` is the effective value, so a *missing* field reads as
+  // anonymous. The form creator rebuilds its outgoing request from a fixed
+  // field list and drops anything it does not know about — the same mechanism
+  // that used to clear `notifiedAt` — so an omission has to be compared on the
+  // effective value or this guard would be bypassed by leaving the field out.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_named.json', {
+    id: 'req_named', formId: 'form_1', title: 'attributed', status: 'open',
+    asClass: 'AS200', anonymous: false, space: 'shared', assignedUsernames: [],
+  });
+  const out = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: { id: 'req_named', formId: 'form_1', space: 'shared', title: 'edited' },
+  });
+  if (out.ok) throw new Error('an omitted field turned an attributed request anonymous');
+  if (proxy.root.read(['requests'], 'req_named.json').anonymous !== false) {
+    throw new Error('the request changed anyway');
+  }
+});
+
+check('an unchanged anonymity field survives an ordinary edit of an issued request', () => {
+  // The guard must not make issued requests uneditable. Everything other than
+  // anonymity still saves.
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: {
+      id: 'req_shared', formId: 'form_1', space: 'shared',
+      title: 'corrected title', anonymous: true,
+    },
+  });
+  if (!out.ok) throw new Error(`an ordinary edit was refused: ${out.error}`);
+  const stored = proxy.root.read(['requests'], 'req_shared.json');
+  if (stored.title !== 'corrected title') throw new Error('the edit did not land');
+  if (stored.anonymous !== true) throw new Error('anonymity moved during an unrelated edit');
+});
+
 check('the subject can name somebody else on the roster', () => {
   // An administrator issuing forms for an event somebody else ran.
   const proxy = detachment();

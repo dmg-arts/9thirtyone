@@ -679,5 +679,91 @@ check('the server-side audit set is not empty, so the checks above can fail', ()
   }
 });
 
+/*
+ * The third copy of that same list, and why it is allowed to exist.
+ *
+ * `SERVER_AUDIT_ACTIONS` in Code.gs is what stops a client *claiming* an action
+ * the script writes itself — an instructor filing a `response.deleted` for a
+ * response nobody touched, or an `account.roles.changed` for a grant that never
+ * happened. It has to name exactly the actions the script really does write, in
+ * both directions: one missing name is a forgeable row, and one extra name is
+ * an action nobody can record at all.
+ */
+const guarded = new Set([...SOURCE.slice(
+  SOURCE.indexOf('var SERVER_AUDIT_ACTIONS = {'),
+  SOURCE.indexOf('};', SOURCE.indexOf('var SERVER_AUDIT_ACTIONS = {')),
+).matchAll(/'([^']+)': true/g)].map((m) => m[1]));
+
+check('the client-audit guard names every action the server writes', () => {
+  const missing = [...serverAudited].filter((a) => !guarded.has(a));
+  if (missing.length) {
+    throw new Error(`a client could file ${missing.join(', ')} itself — add them to `
+      + 'SERVER_AUDIT_ACTIONS in Code.gs, or the log can be made to describe events that '
+      + 'never happened');
+  }
+});
+
+check('the client-audit guard names nothing the server does not write', () => {
+  const phantom = [...guarded].filter((a) => !serverAudited.has(a));
+  if (phantom.length) {
+    throw new Error(`SERVER_AUDIT_ACTIONS refuses ${phantom.join(', ')} from a client, and `
+      + 'Code.gs does not write it either — so that action can now be recorded by nobody');
+  }
+});
+
+check('the audit action a client sends goes through the guard, not straight to the log', () => {
+  if (!/recordAudit'\) return appendClientAudit\(/.test(SOURCE)) {
+    throw new Error('recordAudit calls appendAudit directly again, which accepts any action '
+      + 'name, any detail and its own severity from any instructor');
+  }
+});
+
+check('a client cannot choose the severity of its own audit entry', () => {
+  const fn = SOURCE.slice(SOURCE.indexOf('function appendClientAudit'));
+  const body = fn.slice(0, fn.indexOf('\n}'));
+  if (/severe: Boolean\(entry\.severe\)|severe: entry\.severe/.test(body)) {
+    throw new Error('severity is taken from the request, so a wipe can be filed as routine');
+  }
+  if (!/CLIENT_AUDIT_ACTIONS\[action\]/.test(body)) {
+    throw new Error('severity does not come from the table');
+  }
+});
+
+/*
+ * The sign-in record, source-checked for the two things that cannot be proven
+ * by running it: that it cannot record somebody who was refused, and that it
+ * cannot refuse somebody because it failed.
+ */
+check('the sign-in record is written after the role check, never before it', () => {
+  const roleCheck = SOURCE.indexOf("return fail('That account is not allowed to do this.')");
+  const stamp = SOURCE.indexOf('noteSignIn(root, account', roleCheck - 4000);
+  if (roleCheck < 0 || stamp < 0) throw new Error('one of the two is no longer there');
+  if (stamp < roleCheck) {
+    throw new Error('a caller the roster refuses would be recorded as having signed in');
+  }
+});
+
+check('nothing the sign-in record does can fail the request it describes', () => {
+  const fn = SOURCE.slice(SOURCE.indexOf('function noteSignIn'));
+  const body = fn.slice(0, fn.indexOf('\nfunction '));
+  if (!/try \{\s*\n\s*refusal = recordSignIn\(/.test(body)) {
+    throw new Error('the Drive work is no longer inside a try, so a bad minute on the identity '
+      + 'gate locks out the whole detachment at once');
+  }
+  if (!/catch \(err\) \{[\s\S]{0,400}?return null;/.test(body)) {
+    throw new Error('the catch no longer swallows');
+  }
+});
+
+check('the identity pin is off unless the deployment asks for it', () => {
+  if (!/identityPinning: String\(props\.getProperty\('IDENTITY_PINNING'\)/.test(SOURCE)) {
+    throw new Error('pinning is no longer read from a Script Property, so switching it on or '
+      + 'off needs another paste');
+  }
+  if (!/cfg\.identityPinning === 'refuse'/.test(SOURCE)) {
+    throw new Error('the refusal is not gated on the property');
+  }
+});
+
 console.log(failures ? `\n${failures} proxy check(s) failed.` : '\nAll proxy checks passed.');
 process.exit(failures ? 1 : 0);

@@ -831,6 +831,20 @@ export async function applyRollover(moves, deactivate) {
  * emits it in place of `account.updated` when roles move, so the client's
  * `account.updated` for that same edit is the duplicate.
  *
+ * `account.first_signin` and `account.identity.changed` are here for a stronger
+ * version of the same reason. Both are written at the proxy's identity gate,
+ * which is the only place a sign-in can be recorded honestly: at sign-in there
+ * is no session yet, so `token()` throws and the client could not write them
+ * even if it were trusted to. They are listed because the contract is checked
+ * in both directions — `tests/unit/proxy.test.mjs` fails if Code.gs writes an
+ * action this set does not name, and fails again if this set names one Code.gs
+ * does not write, so neither half can drift alone.
+ *
+ * **Nothing but action names belongs between the brackets below.** That check
+ * reads this list by matching every quoted string in it, so an apostrophe in a
+ * comment placed inside the set arrives as an action and fails both directions
+ * at once.
+ *
  * The maintenance actions are deliberately absent. `database.exported_anonymised`
  * and friends are reachable only when `canDoMaintenance()` is true, which is
  * `!usingProxy()`, so they never travel this path — and the proxy has no action
@@ -843,6 +857,8 @@ const SERVER_RECORDED_AUDIT = new Set([
   'account.updated',
   'account.roles.changed',
   'account.deleted',
+  'account.first_signin',
+  'account.identity.changed',
   'roster.rollover',
 ]);
 

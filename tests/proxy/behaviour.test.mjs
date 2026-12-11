@@ -478,7 +478,7 @@ check('a client cannot forge the actor on an audit entry', () => {
   const proxy = detachment();
   proxy.post({
     action: 'recordAudit', idToken: as('instructor'),
-    entry: { action: 'x', summary: 'y', actor: { username: 'somebody-else' } },
+    entry: { action: 'database.reindexed', summary: 'y', actor: { username: 'somebody-else' } },
   });
   const entry = Object.entries(proxy.root.snapshot()).find(([k]) => k.startsWith('audit/'))[1];
   if (entry.actor.username !== 'instructor') {
@@ -2348,6 +2348,21 @@ check('flags are capped and deduplicated, and a nonsense count becomes zero', ()
 
 const seeMarker = (proxy, id) => proxy.root.put(['activity', 'seen'], `${id}.json`, {});
 
+/**
+ * The marker ids other than the asker's own.
+ *
+ * Every one of these reads is itself a sign-in-shaped action, so asking the
+ * question records the person asking it. That is correct, and it means a test
+ * that seeds two markers and expects two is really expecting three.
+ */
+const seenBesides = (out, asker) => (out.activity.seen || [])
+  .filter((id) => id !== asker).sort();
+
+/** Every audit entry in the store, for asserting on what was and was not written. */
+const auditEntries = (proxy) => Object.entries(proxy.root.snapshot())
+  .filter(([path]) => path.startsWith('audit/'))
+  .map(([, entry]) => entry);
+
 check('the roster reply is unchanged unless activity is asked for', () => {
   const proxy = detachment();
   seeMarker(proxy, 'usr_cadet');
@@ -2365,13 +2380,20 @@ check('a commander asking for activity gets the accounts that have ever been use
   if (out.activity.known !== true || out.activity.visible !== true) {
     throw new Error(JSON.stringify(out.activity));
   }
-  if (out.activity.seen.slice().sort().join(',') !== 'usr_cadet,usr_cadre') {
+  if (seenBesides(out, 'usr_commander').join(',') !== 'usr_cadet,usr_cadre') {
     throw new Error(`seen: ${JSON.stringify(out.activity.seen)}`);
   }
+  // The commander is in there too, because asking is signing in. Stated rather
+  // than filtered away: a reply that left the asker out would be answering
+  // "who has signed in" with a list that is wrong about the one person reading
+  // it, and the first thing he will do is look for his own name.
+  if (!out.activity.seen.includes('usr_commander')) {
+    throw new Error('the asker was recorded nowhere, so the write did not run on this path');
+  }
   // And the join the client will do actually works against the roster it was
-  // handed in the same reply: five of the seven accounts have never signed in.
+  // handed in the same reply.
   const never = out.users.filter((u) => !out.activity.seen.includes(u.id));
-  if (never.length !== out.users.length - 2) throw new Error(`never: ${never.length}`);
+  if (never.length !== out.users.length - 3) throw new Error(`never: ${never.length}`);
 });
 
 check('an instructor is told the server knows, and that this is not theirs to see', () => {
@@ -2394,14 +2416,20 @@ check('cadre see it, because cadre are who run onboarding', () => {
 });
 
 check('no activity folder yet reads as nobody seen, never as unsupported', () => {
-  // Before the first stamp lands there is no folder. That has to answer
+  // Before the first stamp lands there is no folder at all. That has to answer
   // "nobody has signed in", with `known: true`, rather than looking like a
   // server that cannot answer — otherwise the client shows a blank where it
   // should show the whole roster as outstanding.
+  //
+  // The asker's own marker is the one thing in it, because the gate writes
+  // before the read runs. So the assertion is that the folder's absence is not
+  // read as unsupported, and that nothing appears in it that nobody earned.
   const proxy = detachment();
   const out = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
   if (out.activity.known !== true) throw new Error('an empty store read as unsupported');
-  if (out.activity.seen.length !== 0) throw new Error('markers appeared from nowhere');
+  if (seenBesides(out, 'usr_admin').length !== 0) {
+    throw new Error(`markers appeared from nowhere: ${JSON.stringify(out.activity.seen)}`);
+  }
 });
 
 check('a marker must be named <id>.json, which is the contract with the write', () => {
@@ -2413,12 +2441,14 @@ check('a marker must be named <id>.json, which is the contract with the write', 
   proxy.root.path(['activity', 'seen']);
   proxy.root.put(['activity', 'seen'], 'usr_cadet', {});
   const bare = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
-  if (bare.activity.seen.length !== 0) {
+  if (bare.activity.seen.includes('usr_cadet')) {
     throw new Error('a bare marker was read, so the listing contract is not what this assumes');
   }
   seeMarker(proxy, 'usr_cadet');
   const proper = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
-  if (proper.activity.seen.join(',') !== 'usr_cadet') throw new Error('the record name was not read');
+  if (seenBesides(proper, 'usr_admin').join(',') !== 'usr_cadet') {
+    throw new Error('the record name was not read');
+  }
 });
 
 check('a marker whose name is not an account id is ignored', () => {
@@ -2426,7 +2456,7 @@ check('a marker whose name is not an account id is ignored', () => {
   proxy.root.put(['activity', 'seen'], '_notes.json', {});
   seeMarker(proxy, 'usr_cadet');
   const out = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
-  if (out.activity.seen.join(',') !== 'usr_cadet') {
+  if (seenBesides(out, 'usr_admin').join(',') !== 'usr_cadet') {
     throw new Error(`seen: ${JSON.stringify(out.activity.seen)}`);
   }
 });
@@ -2441,6 +2471,442 @@ check('the marker list never carries anything but ids', () => {
   if (JSON.stringify(out.activity).includes('2026-12-10')) {
     throw new Error('a marker body reached the reply');
   }
+});
+
+/* ------------------------------------------------------------------ *
+ * account usage — the write half, and the identity pin
+ *
+ * Two things ride one visit to one document. The marker's existence answers
+ * the commander's question — which accounts have never been used — and the
+ * `sub` inside it is the first time this app has had any notion of identity
+ * beyond "an address on the roster matched".
+ *
+ * The checks that matter most here are the negative ones. This code runs on
+ * the identity gate, ahead of every action in the app, so the question is not
+ * only whether it records the right thing: it is whether it can ever stop
+ * somebody signing in.
+ * ------------------------------------------------------------------ */
+
+/** A detachment where one roster address has two Google accounts behind it. */
+const recycled = (properties = {}) => {
+  const people = [
+    account('cadet', 'cadet@x.edu', ['student']),
+    account('admin', 'admin@x.edu', ['admin']),
+  ];
+  const proxy = createProxy({
+    properties,
+    tokens: {
+      'tok-cadet': validToken('cadet@x.edu'),
+      'tok-admin': validToken('admin@x.edu'),
+      // The same roster address, a different Google account. What a recycled
+      // institutional address looks like from here, and indistinguishable from
+      // a person whose own Google account was replaced.
+      'tok-new-holder': { ...validToken('cadet@x.edu'), sub: 'sub-somebody-else' },
+    },
+  });
+  seedRoster(proxy.root, people);
+  return proxy;
+};
+
+check('a cadet fetching their bundle is recorded as having signed in', () => {
+  const proxy = detachment();
+  const out = proxy.post({ action: 'bundle', idToken: as('cadet') });
+  if (!out.ok) throw new Error(out.error);
+  if (!proxy.root.read(['activity', 'seen'], 'usr_cadet.json')) {
+    throw new Error('no marker was written');
+  }
+  // End to end, through the action the commander's screen will actually use.
+  // The name the write chose and the name the read expects are the one thing
+  // that cannot be checked by either half alone.
+  const seen = proxy.post({ action: 'roster', idToken: as('admin'), activity: true });
+  if (!seen.activity.seen.includes('usr_cadet')) {
+    throw new Error('the write and the read disagree about the filename');
+  }
+});
+
+check('the marker holds the Google account and nothing else', () => {
+  // No date, deliberately: the receipts already carry the time axis, and a
+  // second record of when a named cadet was present is exactly the
+  // correlation `tools/export-anon.js` exists to defeat.
+  const proxy = detachment();
+  proxy.post({ action: 'bundle', idToken: as('cadet') });
+  const marker = proxy.root.read(['activity', 'seen'], 'usr_cadet.json');
+  const keys = Object.keys(marker).sort().join(',');
+  if (keys !== 'sub') throw new Error(`the marker holds ${keys}`);
+  if (marker.sub !== 'sub-cadet@x.edu') throw new Error(`pinned ${marker.sub}`);
+});
+
+check('a staff member landing on their own screens is recorded too', () => {
+  const proxy = detachment();
+  proxy.post({ action: 'overview', idToken: as('instructor') });
+  if (!proxy.root.read(['activity', 'seen'], 'usr_instructor.json')) {
+    throw new Error('an instructor signing in left no record');
+  }
+});
+
+check('the first sign-in writes one audit entry, and later ones write none', () => {
+  const proxy = detachment();
+  proxy.post({ action: 'bundle', idToken: as('cadet') });
+  proxy.post({ action: 'bundle', idToken: as('cadet') });
+  proxy.post({ action: 'catalog', idToken: as('cadet') });
+  const first = auditEntries(proxy).filter((e) => e.action === 'account.first_signin');
+  if (first.length !== 1) throw new Error(`${first.length} entries for one account`);
+  if (first[0].actor.username !== 'cadet') throw new Error('the entry names somebody else');
+  if (first[0].severe !== false) throw new Error('arriving was recorded as severe');
+  const changed = auditEntries(proxy).filter((e) => e.action === 'account.identity.changed');
+  if (changed.length) throw new Error('signing in twice read as a different Google account');
+});
+
+check('submitting is not a sign-in, and does not pay for one', () => {
+  // `submit` holds the script lock across every operation it makes, and that
+  // number is how many cadets can submit at once. A cadet cannot reach it
+  // without having fetched a bundle moments earlier, so there is nothing to
+  // learn here and a real cost to adding.
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_shared', answers: { q1: 5 },
+  });
+  if (!out.ok) throw new Error(out.error);
+  if (proxy.root.read(['activity', 'seen'], 'usr_cadet.json')) {
+    throw new Error('submit stamped a marker, inside the lock every cadet queues behind');
+  }
+});
+
+check('a sign-in that cannot be recorded still signs in', () => {
+  // The rule `js/audit.js` states, sharpened for this path: losing a sign-in
+  // record is bad, failing every sign-in in the detachment because Drive had a
+  // bad minute is worse.
+  //
+  // The failure is injected on the marker folder itself rather than on
+  // `Utilities.newBlob`, which was the first attempt: Apps Script's JWT decode
+  // goes through `newBlob` too, so breaking it refused the token before the
+  // gate was ever reached and the test passed for the wrong reason.
+  const proxy = detachment();
+  const folder = proxy.root.path(['activity', 'seen']);
+  folder.createFile = () => { throw new Error('Drive is having a day'); };
+  const out = proxy.post({ action: 'bundle', idToken: as('cadet') });
+  if (!out.ok) throw new Error(`a cadet was locked out by the stamp: ${out.error}`);
+  if (!out.bundle) throw new Error('the bundle did not come back');
+  // And the write really did fail, or the check above proves nothing.
+  if (proxy.root.read(['activity', 'seen'], 'usr_cadet.json')) {
+    throw new Error('the marker was written anyway, so this test is inert');
+  }
+});
+
+check('a refused caller leaves no record of having signed in', () => {
+  const proxy = createProxy({
+    tokens: { off: validToken('off@x.edu'), ghost: validToken('ghost@x.edu') },
+  });
+  seedRoster(proxy.root, [account('off', 'off@x.edu', ['admin'], { active: false })]);
+  proxy.post({ action: 'roster', idToken: 'off' });
+  proxy.post({ action: 'roster', idToken: 'ghost' });
+  if (proxy.root.folders.has('activity')) {
+    throw new Error('a refused sign-in was recorded as a sign-in');
+  }
+});
+
+check('a name every object answers to is not an action', () => {
+  // `ACTIONS['constructor']` is a function, so a truthiness test on the lookup
+  // said yes. It was then refused further down by accident, with a message
+  // about roles rather than about the action.
+  const proxy = detachment();
+  for (const action of ['constructor', 'toString', 'hasOwnProperty']) {
+    const out = proxy.post({ action, idToken: as('admin') });
+    if (out.ok) throw new Error(`${action} was accepted as an action`);
+    if (!/unknown action/i.test(out.error)) {
+      throw new Error(`${action} was refused as "${out.error}"`);
+    }
+  }
+  if (proxy.root.folders.has('activity')) {
+    throw new Error('one of them reached the sign-in record');
+  }
+});
+
+check('a cadet cannot be recorded under an id that is not one', () => {
+  // The id becomes a filename, and it reaches the roster from an
+  // administrator's client rather than from this script.
+  const proxy = createProxy({ tokens: { odd: validToken('odd@x.edu') } });
+  seedRoster(proxy.root, [{
+    id: '../../escape', username: 'odd', email: 'odd@x.edu', roles: ['admin'], active: true,
+  }]);
+  const out = proxy.post({ action: 'roster', idToken: 'odd' });
+  if (!out.ok) throw new Error(`a valid sign-in was refused over its own id: ${out.error}`);
+  const paths = Object.keys(proxy.root.snapshot()).join('|');
+  if (paths.includes('escape')) throw new Error(`an id escaped its folder: ${paths}`);
+});
+
+check('a marker written before the pin adopts the account that arrives', () => {
+  // Nothing to report: the first Google account to turn up is the only
+  // candidate, and refusing here would lock out every account that predates
+  // the pin — which, on the paste that introduces it, is all of them.
+  const proxy = detachment();
+  proxy.root.put(['activity', 'seen'], 'usr_cadet.json', {});
+  const out = proxy.post({ action: 'bundle', idToken: as('cadet') });
+  if (!out.ok) throw new Error(out.error);
+  const marker = proxy.root.read(['activity', 'seen'], 'usr_cadet.json');
+  if (marker.sub !== 'sub-cadet@x.edu') throw new Error(JSON.stringify(marker));
+  const noise = auditEntries(proxy).filter((e) => e.action.indexOf('account.') === 0);
+  if (noise.length) throw new Error(`adopting a pin wrote ${noise[0].action}`);
+});
+
+check('a different Google account on the same address is recorded, and let through', () => {
+  const proxy = recycled();
+  proxy.post({ action: 'bundle', idToken: 'tok-cadet' });
+  const out = proxy.post({ action: 'bundle', idToken: 'tok-new-holder' });
+  if (!out.ok) throw new Error(`refused with pinning off: ${out.error}`);
+
+  const changed = auditEntries(proxy).filter((e) => e.action === 'account.identity.changed');
+  if (changed.length !== 1) throw new Error(`${changed.length} entries for one change`);
+  if (changed[0].severe !== true) throw new Error('an account changing hands was filed as routine');
+
+  // Adopted as well as reported, which is what keeps it to one entry per
+  // change rather than one per sign-in for as long as the mismatch lasts.
+  proxy.post({ action: 'bundle', idToken: 'tok-new-holder' });
+  const again = auditEntries(proxy).filter((e) => e.action === 'account.identity.changed');
+  if (again.length !== 1) throw new Error(`${again.length} entries after a repeat sign-in`);
+});
+
+check('with pinning on, a different Google account is refused', () => {
+  const proxy = recycled({ IDENTITY_PINNING: 'refuse' });
+  proxy.post({ action: 'bundle', idToken: 'tok-cadet' });
+  const out = proxy.post({ action: 'bundle', idToken: 'tok-new-holder' });
+  if (out.ok) throw new Error('a different Google account signed in on a recycled address');
+  if (!/different Google account/i.test(out.error)) throw new Error(out.error);
+  // And the holder it belongs to is unaffected, which is the whole reason the
+  // refusal is per-account rather than a mode the detachment runs in.
+  const fine = proxy.post({ action: 'bundle', idToken: 'tok-cadet' });
+  if (!fine.ok) throw new Error(`the real holder was locked out: ${fine.error}`);
+});
+
+check('pinning is off unless the deployment says otherwise', () => {
+  // The default has to be the safe one. This is the only new refusal on the
+  // path where a mistake costs the whole detachment its access at once, and
+  // switching it on is a Script Property rather than another paste.
+  const proxy = recycled({ IDENTITY_PINNING: 'yes please' });
+  proxy.post({ action: 'bundle', idToken: 'tok-cadet' });
+  const out = proxy.post({ action: 'bundle', idToken: 'tok-new-holder' });
+  if (!out.ok) throw new Error(`an unrecognised setting refused a sign-in: ${out.error}`);
+});
+
+check('changing an account email clears its sign-in record', () => {
+  // The one roster edit that can hand an account to a different person. Both
+  // things the marker holds stop being true: somebody has used this account,
+  // and it was that Google account.
+  const proxy = detachment();
+  proxy.post({ action: 'bundle', idToken: as('cadet') });
+  const out = proxy.post({
+    action: 'accountUpdate', idToken: as('admin'),
+    id: 'usr_cadet', patch: { email: 'someone.else@x.edu' },
+  });
+  if (!out.ok) throw new Error(out.error);
+  if (proxy.root.read(['activity', 'seen'], 'usr_cadet.json')) {
+    throw new Error('the new holder inherits a pin they cannot match and a record that is false');
+  }
+});
+
+check('an edit that leaves the email alone leaves the record alone', () => {
+  const proxy = detachment();
+  proxy.post({ action: 'bundle', idToken: as('cadet') });
+  proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: 'usr_cadet', patch: { asClass: 'AS300' },
+  });
+  if (!proxy.root.read(['activity', 'seen'], 'usr_cadet.json')) {
+    throw new Error('a class-year correction erased the sign-in record');
+  }
+});
+
+check('deleting an account clears its sign-in record', () => {
+  const proxy = detachment();
+  proxy.post({ action: 'bundle', idToken: as('cadet') });
+  const out = proxy.post({ action: 'accountDelete', idToken: as('admin'), id: 'usr_cadet' });
+  if (!out.ok) throw new Error(out.error);
+  if (proxy.root.read(['activity', 'seen'], 'usr_cadet.json')) {
+    throw new Error('a marker outlived the account, so the folder grows with history');
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * the audit log as a write surface
+ *
+ * `recordAudit` took any action name, any summary, any detail and its own
+ * severity from any instructor. The actor was already stamped from the token,
+ * so nothing could be filed against somebody else — but the log is read to
+ * establish what happened, and a row describing an event that did not occur is
+ * worse than a missing row.
+ * ------------------------------------------------------------------ */
+
+check('a client cannot file an entry the proxy writes itself', () => {
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'recordAudit', idToken: as('instructor'),
+    entry: { action: 'response.deleted', summary: 'Deleted a response nobody touched' },
+  });
+  if (out.ok) throw new Error('an instructor filed a deletion that never happened');
+  if (auditEntries(proxy).some((e) => e.action === 'response.deleted')) {
+    throw new Error('it was refused and written anyway');
+  }
+});
+
+check('a role grant cannot be invented by the client either', () => {
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'recordAudit', idToken: as('admin'),
+    entry: { action: 'account.roles.changed', summary: 'Made somebody commander' },
+  });
+  if (out.ok) throw new Error('a role change was filed by the client');
+});
+
+check('a malformed audit action is refused', () => {
+  const proxy = detachment();
+  for (const action of ['x', '', 'Response.Deleted', 'a.b.c.d.e', '../../etc', 'has space.x']) {
+    const out = proxy.post({
+      action: 'recordAudit', idToken: as('admin'), entry: { action, summary: 'y' },
+    });
+    if (out.ok) throw new Error(`"${action}" was accepted as an action name`);
+  }
+});
+
+check('an action this build does not know is kept, and marked as unknown', () => {
+  // A strict allowlist would freeze the audit vocabulary at this paste. The
+  // client ships whenever it likes; the proxy is pasted by hand and is meant
+  // to be pasted once. So a well-formed unknown action is written rather than
+  // rejected, and marked, which is the difference between "a row this build
+  // did not know about" and "whatever an instructor felt like writing".
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'recordAudit', idToken: as('admin'),
+    entry: { action: 'form.archived', summary: 'Archived a form', severe: true },
+  });
+  if (!out.ok) throw new Error(`a later client's entry was rejected: ${out.error}`);
+  const entry = auditEntries(proxy).find((e) => e.action === 'form.archived');
+  if (!entry) throw new Error('accepted, and not written');
+  if (entry.unrecognised !== true) throw new Error('an unknown action was not marked as one');
+  if (entry.severe !== false) throw new Error('an unknown action claimed severity for itself');
+});
+
+check('severity comes from the proxy, never from the body', () => {
+  const proxy = detachment();
+  proxy.post({
+    action: 'recordAudit', idToken: as('admin'),
+    entry: { action: 'database.wiped', summary: 'Deleted everything', severe: false },
+  });
+  const entry = auditEntries(proxy).find((e) => e.action === 'database.wiped');
+  if (entry.severe !== true) throw new Error('a wipe was filed as routine because the body said so');
+  if ('unrecognised' in entry) throw new Error('a known action was marked unknown');
+});
+
+check('an oversized detail is replaced by a note saying so', () => {
+  // Dropped rather than truncated: half a JSON object in a log field reads as
+  // data and is not. And the log is read back one document at a time, so what
+  // goes into it is a cost everybody pays later.
+  const proxy = detachment();
+  proxy.post({
+    action: 'recordAudit', idToken: as('admin'),
+    entry: { action: 'database.reindexed', summary: 'Rebuilt', detail: { blob: 'z'.repeat(5000) } },
+  });
+  const entry = auditEntries(proxy).find((e) => e.action === 'database.reindexed');
+  if (JSON.stringify(entry).includes('zzzz')) throw new Error('the blob was stored');
+  if (!entry.detail || !entry.detail.omitted) throw new Error('the field went silently empty');
+});
+
+check('a long summary is clamped rather than refused', () => {
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'recordAudit', idToken: as('admin'),
+    entry: { action: 'database.imported', summary: 'q'.repeat(4000) },
+  });
+  if (!out.ok) throw new Error(out.error);
+  const entry = auditEntries(proxy).find((e) => e.action === 'database.imported');
+  if (entry.summary.length > 501) throw new Error(`stored ${entry.summary.length} characters`);
+  if (entry.summary.length < 100) throw new Error('the summary was thrown away rather than clamped');
+});
+
+/* ------------------------------------------------------------------ *
+ * what may arrive on a new account
+ *
+ * `addAccount` stored whatever object the client sent. The username is the one
+ * that mattered: it becomes a receipt filename and it is the key
+ * `anonymiseEverywhere` matches on when somebody is deleted, so a username
+ * that is not safe as a filename, or a duplicate of somebody else's, shares or
+ * orphans records that are supposed to be one person's.
+ * ------------------------------------------------------------------ */
+
+const newAccount = (proxy, extra) => proxy.post({
+  action: 'accountCreate', idToken: as('admin'),
+  account: {
+    id: 'usr_added', username: 'added', email: 'added@x.edu', roles: ['student'], ...extra,
+  },
+});
+
+check('a username that is not safe as a filename is refused', () => {
+  const proxy = detachment();
+  for (const username of ['has/slash', 'HasCase', '_index', '..', 'has space', '']) {
+    const out = newAccount(proxy, { username });
+    if (out.ok) throw new Error(`"${username}" was accepted as a username`);
+  }
+});
+
+check("the app's own last.first username format is not refused", () => {
+  // `suggestUsername` generates `last.first`, so a rule borrowed from
+  // `ID_PATTERN` — which rejects a dot — would have refused the default format
+  // the app has always produced, on every account created from here on.
+  const proxy = detachment();
+  const out = newAccount(proxy, { id: 'usr_gd', username: 'gaspar.david', email: 'gd@x.edu' });
+  if (!out.ok) throw new Error(out.error);
+});
+
+check('two accounts cannot share a username', () => {
+  const proxy = detachment();
+  const out = newAccount(proxy, { username: 'cadet' });
+  if (out.ok) throw new Error('a second account was filed under an existing username');
+  if (!/username/i.test(out.error)) throw new Error(out.error);
+});
+
+check('two accounts cannot share an id', () => {
+  const proxy = detachment();
+  const out = newAccount(proxy, { id: 'usr_cadet' });
+  if (out.ok) throw new Error('a second account took an existing id');
+});
+
+check('an account cannot arrive without a usable id', () => {
+  const proxy = detachment();
+  for (const id of [undefined, '', 'usr/../escape', 'has space']) {
+    const out = newAccount(proxy, { id });
+    if (out.ok) throw new Error(`"${id}" was accepted as an id`);
+  }
+});
+
+check('a role this detachment does not have is refused', () => {
+  const proxy = detachment();
+  if (newAccount(proxy, { roles: ['superuser'] }).ok) throw new Error('an invented role was stored');
+  if (newAccount(proxy, { roles: 'admin' }).ok) throw new Error('roles were accepted as a string');
+  const patched = proxy.post({
+    action: 'accountUpdate', idToken: as('admin'),
+    id: 'usr_instructor', patch: { roles: ['superuser'] },
+  });
+  if (patched.ok) throw new Error('an invented role was granted by an edit');
+});
+
+check('an oversized account record is refused, because everybody reads the roster', () => {
+  // `users.json` is one document, read by `findAccount` on every authenticated
+  // request in the detachment. An oversized record is a tax on every sign-in,
+  // every screen and every submission, paid by everyone.
+  const proxy = detachment();
+  const out = newAccount(proxy, { notes: 'x'.repeat(4000) });
+  if (out.ok) throw new Error('a 4KB account record went into the roster');
+  const fine = newAccount(proxy, { section: 'Alpha' });
+  if (!fine.ok) throw new Error(`an ordinary account was refused: ${fine.error}`);
+});
+
+check('a field this proxy has never heard of is kept, not dropped', () => {
+  // A whitelist would silently lose a roster field the next client release
+  // adds, and the client is the only half of this pair that can change freely.
+  // The size cap above is the bound on harm instead.
+  const proxy = detachment();
+  const out = newAccount(proxy, { flight: 'Bravo' });
+  if (!out.ok) throw new Error(out.error);
+  const stored = proxy.root.read(['users'], 'users.json').users.find((u) => u.id === 'usr_added');
+  if (stored.flight !== 'Bravo') throw new Error('an unrecognised field was dropped in silence');
 });
 
 console.log(failures ? `\n${failures} behaviour check(s) failed.` : '\nAll proxy behaviour checks passed.');

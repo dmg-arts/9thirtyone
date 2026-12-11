@@ -55,6 +55,16 @@ export const AUDIT_LABELS = {
   // important row in the log, granting somebody the commander role, the one
   // row that read as a dotted identifier. Det 752's log held 22 of them.
   'account.roles.changed': 'Roles changed',
+  // Written server-side at the identity gate, once per account ever. The log
+  // cannot answer "who has never signed in" — that is an absence across all of
+  // history, and this store is read a month at a time — but it is the
+  // human-readable "joined on" row for the accounts that have.
+  'account.first_signin': 'First sign-in',
+  // The same roster address, a different Google account behind it. Severe: it
+  // is either a recycled institutional address inheriting somebody else's
+  // account, or a person's Google account being replaced, and the log is where
+  // the difference gets established.
+  'account.identity.changed': 'Google account changed',
   'roster.rollover': 'Academic year advanced',
   'database.exported_anonymised': 'Anonymised export',
   'database.imported': 'Backup imported',

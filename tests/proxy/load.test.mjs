@@ -162,8 +162,18 @@ check('one cadet’s whole drill night is two posts and one token verification',
   proxy.post({ action: 'bundle', idToken: as(cadet(1)) });
   submit(proxy, cadet(1));
 
+  // Raised from 40 to 44 on 11 Dec 2026, when the sign-in record landed at the
+  // identity gate. The whole increase is the first `bundle` and it is spent
+  // once: 8 operations to write the marker and the one `account.first_signin`
+  // entry this account will ever produce, plus 4 more here because this
+  // fixture is also the first sign-in the *detachment* has ever had and
+  // creates `activity/seen/` and the audit month folder on the way through.
+  // Every call this cadet makes after it pays nothing — the script cache
+  // answers, and `submit` is deliberately not a sign-in-shaped action, so the
+  // half of this sequence that holds the lock is untouched. Measured, not
+  // estimated: see the sign-in check below for the split.
   const cost = ops();
-  if (cost > 40) throw new Error(`${cost} Drive operations for one cadet, budget 40`);
+  if (cost > 44) throw new Error(`${cost} Drive operations for one cadet, budget 44`);
 
   // One verification, not two: the script caches a verified token by its own
   // digest, and that cache is the only thing standing between a public endpoint
@@ -563,6 +573,73 @@ check('asking who has signed in costs one listing, whatever the roster size', ()
   }
   console.log(`       who-has-signed-in: +${small.ops - plain.ops} Apps Script calls and `
     + `${small.batches} REST round trip at 45 accounts, ${large.batches} at 450`);
+});
+
+check('recording a sign-in is paid once, holds no lock, and is flat in the roster', () => {
+  // New write behaviour on the hottest path there is: the identity gate runs
+  // ahead of every action in the app. Three things have to hold.
+  //
+  //   - **Paid once per account, not once per screen.** A cadet opening the app
+  //     makes several calls; a staff member moving between screens makes
+  //     dozens. The script cache is what makes that free, and the cache key
+  //     carries the Google `sub` as well as the account id — so an imposter
+  //     cannot arrive behind the real holder and find the check already done.
+  //   - **No lock, ever.** `submit` holds the script lock across all of its
+  //     Drive work and that number is how many cadets can submit at once. A
+  //     stamp that took the lock would put every sign-in in the detachment into
+  //     that queue, on the one night everybody opens the app at the same time.
+  //   - **Flat in roster size**, like everything else on this path.
+  //
+  // The difference between a first call and a second is the stamp exactly:
+  // token verification is an outbound call, counted by `net()` rather than by
+  // `ops()`, so it does not move this number.
+  const measure = (cadets) => {
+    const proxy = detachment(cadets);
+    resetOps();
+    proxy.lockedOps.length = 0;
+    proxy.post({ action: 'bundle', idToken: as(cadet(1)) });
+    const first = ops();
+    const locked = proxy.lockedOps.length;
+    resetOps();
+    proxy.post({ action: 'bundle', idToken: as(cadet(1)) });
+    return { first, later: ops(), locked };
+  };
+
+  const small = measure(45);
+  const large = measure(450);
+  const stamp = small.first - small.later;
+
+  if (stamp <= 0) {
+    throw new Error('a first sign-in cost no more than a second one, so nothing was recorded '
+      + 'and every assertion below is vacuous');
+  }
+  if (small.locked !== 0) {
+    throw new Error(`the sign-in record took the script lock ${small.locked} time(s) — that is `
+      + 'the gate every cadet queues behind to submit');
+  }
+  if (large.first - large.later !== stamp) {
+    throw new Error(`the stamp costs ${stamp} operations at 45 accounts and `
+      + `${large.first - large.later} at 450 — it is one file per person and must not read the `
+      + 'roster folder to find it');
+  }
+  // 12 at the worst moment there is, which is what this fixture measures: the
+  // first sign-in a detachment ever has creates `activity/seen/` and the audit
+  // month folder as well as writing into them. The recurring cost is 8 — two
+  // folder lookups and the marker, then the same again for the one
+  // `account.first_signin` entry — and it is spent once per account, ever.
+  if (stamp > 12) {
+    throw new Error(`${stamp} operations to record one sign-in, budget 12 — the marker, the one `
+      + 'audit entry that account will ever produce, and the folders they live in');
+  }
+  if (small.later !== large.later) {
+    throw new Error(`a cadet's second call costs ${small.later} operations at 45 accounts and `
+      + `${large.later} at 450`);
+  }
+  if (small.first > 22) {
+    throw new Error(`${small.first} operations for a cadet's first call, budget 22`);
+  }
+  console.log(`       one sign-in: ${stamp} operations once, 0 on every call after it, `
+    + `no lock held, flat from 45 accounts to 450`);
 });
 
 check('altering one account costs the same at 45 accounts as at 450', () => {

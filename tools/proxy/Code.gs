@@ -81,7 +81,7 @@ var PROXY_VERSION = '1.5.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = 'bcc35148';
+var BUILD = 'f153e0df';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
@@ -353,6 +353,13 @@ function config() {
     // with no mail switch must serve every action exactly as before.
     notifyEmail: props.getProperty('NOTIFY_EMAIL'),
     appUrl: props.getProperty('APP_URL'),
+    // Optional, and absent is the normal state. `'refuse'` turns a Google
+    // account mismatch on a roster address into a refusal; anything else
+    // records it and lets the sign-in through. A Script Property rather than a
+    // constant on purpose: this is the one new refusal on the identity gate,
+    // the deployment is pasted by hand and is meant to be pasted once, and a
+    // detachment that needs it switched either way must not need a developer.
+    identityPinning: String(props.getProperty('IDENTITY_PINNING') || '').trim().toLowerCase(),
   };
 }
 
@@ -408,8 +415,18 @@ function doPost(e) {
       return fail('That request was not valid JSON.');
     }
 
+    // `hasOwnProperty` rather than a truthiness test on the lookup, because
+    // every object in Javascript answers to `constructor`, `toString` and the
+    // rest of `Object.prototype`. `ACTIONS['constructor']` is a function, which
+    // is truthy, so `action: 'constructor'` used to get past this line and be
+    // stopped further down by accident — `hasAnyRole` read the function's arity
+    // as a list length and refused for the wrong reason, with the wrong
+    // sentence. Harmless, and not worth leaving in a script that is about to be
+    // pasted for the last time.
+    if (!Object.prototype.hasOwnProperty.call(ACTIONS, body.action)) {
+      return fail('Unknown action.');
+    }
     var required = ACTIONS[body.action];
-    if (!required) return fail('Unknown action.');
 
     // --- 1. who is this, according to Google ---------------------------
     var identity = verifyIdToken(body.idToken, cfg.clientId);
@@ -427,6 +444,15 @@ function doPost(e) {
     if (!hasAnyRole(account, required)) {
       return fail('That account is not allowed to do this.');
     }
+
+    // --- 2b. record that this account has been used --------------------
+    // After the role check, so nothing that was refused leaves a mark saying
+    // somebody signed in. Returns a refusal only for an identity mismatch with
+    // pinning switched on; every other fault inside it is swallowed, because
+    // this is the one path where a failure costs the whole detachment its
+    // access at once.
+    var gate = noteSignIn(root, account, identity.sub, body.action, cfg);
+    if (gate) return gate;
 
     // --- 3. read actions ------------------------------------------------
     // A cadet with no Drive access cannot read the folder to find out what was
@@ -498,7 +524,7 @@ function doPost(e) {
         severe: true
       };
     });
-    if (body.action === 'recordAudit') return appendAudit(root, body.entry, account);
+    if (body.action === 'recordAudit') return appendClientAudit(root, body.entry, account);
 
     // --- 5. the one student write ---------------------------------------
     // Explicit rather than a fall-through: an action added to ACTIONS and not
@@ -730,6 +756,213 @@ function tokenCacheKey(token) {
     hex += (b < 16 ? '0' : '') + b.toString(16);
   }
   return 'idt_' + hex;
+}
+
+/* ------------------------------------------------------------------ *
+ * the sign-in record
+ *
+ * Two things ride the same visit to the same file, because the expensive part
+ * is reaching it at all.
+ *
+ *   1. **Account usage.** The commander asked on 23 Nov 2026 which accounts
+ *      have never been used, so he knows which cadets to go and find in
+ *      person. The question is binary — ever, or never — and the answer is one
+ *      empty-ish document per account whose *existence* is the whole fact. See
+ *      `readSeenAccounts` for why that shape and not a `lastSeen` field or a
+ *      month-foldered log.
+ *   2. **The identity pin.** Until now identity was the verified email address
+ *      and nothing else, so a recycled institutional address inherits whatever
+ *      the previous holder's account could reach. Google's `sub` is the stable
+ *      per-account identifier that address is not; it was being verified and
+ *      thrown away. The marker is the only per-account document written on the
+ *      sign-in path, so pinning costs one field in a file already being
+ *      written rather than a store of its own.
+ *
+ * **Nothing here may fail the request it describes.** `js/audit.js` states the
+ * rule for the log and it is sharper on this path: losing a sign-in record is
+ * bad, failing every sign-in in the detachment because Drive hiccupped is
+ * worse. Every fault is swallowed; the single exception is a deliberate
+ * refusal, which is the one outcome a caller is supposed to see.
+ * ------------------------------------------------------------------ */
+
+/**
+ * Actions that open a session, and are the only ones that pay for this.
+ *
+ * A cadet's client always calls `bundle` first; a staff member's lands on
+ * `overview` and `catalog`, and administration on `roster`. **`submit` is
+ * deliberately absent.** It holds the script lock across every operation it
+ * makes, it is the number that decides how many cadets can submit at once, and
+ * a cadet cannot reach it without having fetched a bundle moments earlier — so
+ * there is nothing to learn there and a real cost to adding.
+ */
+var SIGN_IN_SHAPED = {
+  bundle: true,
+  roster: true,
+  catalog: true,
+  overview: true
+};
+
+/** How long a recorded sign-in stays recorded in the cache. Apps Script's max. */
+var SEEN_CACHE_SECONDS = 21600;
+
+/**
+ * Notes that this account has been used, and checks it is the same person.
+ *
+ * Returns a refusal to hand straight back to the caller, or null to carry on.
+ *
+ * **The cache is what makes this affordable.** A hit costs no Drive operation
+ * at all, so the price is paid once per account per six hours rather than on
+ * every screen — and after the first sign-in there is nothing left to write.
+ * **The key includes the Google `sub`**, not just the account id: keyed on the
+ * id alone, an imposter signing in behind the real holder would find the work
+ * already done and skip the one check that would have caught them.
+ */
+function noteSignIn(root, account, sub, action, cfg) {
+  // Own property only — see the note on the `ACTIONS` lookup in `doPost` for
+  // why a plain index would answer yes to `constructor`.
+  if (!Object.prototype.hasOwnProperty.call(SIGN_IN_SHAPED, action)) return null;
+  if (!SIGN_IN_SHAPED[action]) return null;
+
+  // The id becomes a filename. It reaches the roster from an administrator's
+  // client, so it is checked here rather than trusted — the same reason every
+  // id taken from a request body is checked.
+  var id = String((account && account.id) || '');
+  if (!ID_PATTERN.test(id)) return null;
+
+  var cache = tokenCache();
+  var key = 'seen_' + id + '_' + (sub ? String(sub) : 'nosub');
+  if (cache) {
+    try {
+      if (cache.get(key)) return null;
+    } catch (err) { /* cache unavailable; do the work */ }
+  }
+
+  var refusal;
+  try {
+    refusal = recordSignIn(root, account, id, sub, cfg);
+  } catch (err) {
+    // Swallowed on purpose, and this is the whole reason the work is in a
+    // separate function: a throw anywhere in it must leave the sign-in exactly
+    // as it was before this feature existed.
+    return null;
+  }
+  if (refusal) return refusal;
+
+  if (cache) {
+    try { cache.put(key, '1', SEEN_CACHE_SECONDS); } catch (err) { /* cache full */ }
+  }
+  return null;
+}
+
+/**
+ * The part that touches Drive. Throws freely; `noteSignIn` catches.
+ *
+ * Three outcomes, and the order matters:
+ *
+ *   - **No marker.** First sign-in ever. Create it, and write the one audit
+ *     entry this account will ever produce here. ~50 entries over the life of
+ *     a detachment, the same order as the `account.created` rows already in
+ *     the log, and it gives the commander a dated "joined on" line in the
+ *     place he is already being sent. The marker, not the log, is what answers
+ *     "never": that is an absence across all of history, and a month-bucketed
+ *     log read N months back is the worst possible shape for it.
+ *   - **A marker with no pin.** Written before this account was pinned —
+ *     either by an earlier version or by the sign-in that created it with no
+ *     `sub` to hand. Adopt the current one silently. There is nothing to
+ *     report: the first Google account to arrive is the only candidate, and
+ *     refusing here would lock out every account that predates the pin.
+ *   - **A marker whose pin does not match.** Either the address was recycled,
+ *     or the same person's Google account was replaced. Both are worth
+ *     knowing; only one is an attack, and this code cannot tell them apart.
+ *     So the default is to record and carry on, and the refusal is a Script
+ *     Property away.
+ *
+ * **No date is stored, deliberately.** The receipts already carry the time
+ * axis, so a date here would buy nothing and add a second place where "this
+ * named cadet was present at this moment" is written down — which is the
+ * correlation `tools/export-anon.js` exists to defeat.
+ */
+function recordSignIn(root, account, id, sub, cfg) {
+  var folder = ensureFolder(root, ['activity', 'seen']);
+  var name = id + '.json';
+  var files = folder.getFilesByName(name);
+  var who = account.username || account.email || id;
+
+  if (!files.hasNext()) {
+    folder.createFile(Utilities.newBlob(
+      JSON.stringify(sub ? { sub: String(sub) } : {}), 'application/json', name));
+    appendAudit(root, {
+      action: 'account.first_signin',
+      summary: 'First sign-in by ' + who,
+      target: who,
+      detail: null,
+      severe: false
+    }, account);
+    return null;
+  }
+
+  if (!sub) return null;
+
+  var file = files.next();
+  var pinned = null;
+  try {
+    pinned = JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+  } catch (err) {
+    pinned = null;
+  }
+  var known = (pinned && pinned.sub) ? String(pinned.sub) : '';
+  if (known === String(sub)) return null;
+
+  if (!known) {
+    file.setContent(JSON.stringify({ sub: String(sub) }));
+    return null;
+  }
+
+  if (cfg && cfg.identityPinning === 'refuse') {
+    // Written for the person reading it on a phone, and it names the one thing
+    // that actually unblocks them. An administrator changing the account's
+    // email address clears the marker (see `withRoster`), which is the same
+    // action as handing the account to a different person.
+    return fail('This account is already in use by a different Google account. A database '
+      + 'administrator has to confirm who it belongs to before you can sign in with this one.');
+  }
+
+  // Adopted, then reported. Adopting is what keeps this to one entry per
+  // change rather than one per sign-in for as long as the mismatch lasts.
+  file.setContent(JSON.stringify({ sub: String(sub) }));
+  appendAudit(root, {
+    action: 'account.identity.changed',
+    summary: 'A different Google account signed in as ' + who
+      + ' (the address is the same; the Google account behind it is not)',
+    target: who,
+    detail: null,
+    severe: true
+  }, account);
+  return null;
+}
+
+/**
+ * Drops an account's sign-in marker, so the account reads as never used again.
+ *
+ * Called when the account's email address changes and when it is removed. An
+ * email change is the one roster edit that can hand an account to a different
+ * person outright — `describeAccountChange` says so, and marks it severe for
+ * that reason — and the two things on the marker are "somebody has used this"
+ * and "it was this Google account". Neither survives that edit, so keeping
+ * either would be keeping a record that is now false, and the pin would lock
+ * the new holder out of an account that was deliberately given to them.
+ *
+ * Also what keeps the folder bounded by roster size rather than by history,
+ * which is the property the read depends on.
+ */
+function forgetSeen(root, id) {
+  if (!ID_PATTERN.test(String(id || ''))) return;
+  try {
+    var folder = findFolder(root, ['activity', 'seen']);
+    if (!folder) return;
+    var files = folder.getFilesByName(String(id) + '.json');
+    if (files.hasNext()) files.next().setTrashed(true);
+  } catch (err) { /* never fail a roster edit over a marker */ }
 }
 
 /* ------------------------------------------------------------------ *
@@ -1404,6 +1637,22 @@ function withRoster(mutate, actor, describe) {
       var entry = describe(before, result);
       if (entry) appendAudit(root, entry, actor);
     }
+
+    // An email change hands the account to a different person — it is the only
+    // roster edit that can, which is why `describeAccountChange` marks it
+    // severe. Both things the sign-in marker holds stop being true at that
+    // moment: somebody has used this account, and it was that Google account.
+    // Keeping the marker would keep a record that is now false, and keeping
+    // the pin would lock the new holder out of an account deliberately handed
+    // to them. Inside the lock, and only on the edit that needs it.
+    if (result && result.account && result.account.id) {
+      for (var b = 0; b < before.length; b++) {
+        if (before[b].id === result.account.id
+            && normaliseEmail(before[b].email) !== normaliseEmail(result.account.email)) {
+          forgetSeen(root, result.account.id);
+        }
+      }
+    }
     return json({ ok: true, users: result.users, account: result.account || null });
   } finally {
     lock.releaseLock();
@@ -1546,6 +1795,126 @@ function normaliseEmail(value) {
   return String(value || '').trim().toLowerCase();
 }
 
+/**
+ * Roles an account may hold.
+ *
+ * `SPACE_ACCESS` is not this list: students are absent from it on purpose,
+ * because a space governs who *reads* responses and the respondents are always
+ * cadets. So the roles have to be named once more here, for the one question
+ * that needs all of them — is this a role at all.
+ */
+var KNOWN_ROLES = ['student', 'instructor', 'cadre', 'commander', 'admin'];
+
+/**
+ * The shape of a username, mirroring `validateUsername` in `js/auth.js`.
+ *
+ * **Not `ID_PATTERN`**, and that is the whole reason this constant exists.
+ * `ID_PATTERN` rejects a dot, and the client's own `suggestUsername` *generates*
+ * `last.first` — so checking a username against it would have refused the
+ * default username format the app has always produced, on every account
+ * created from here on.
+ *
+ * The leading-character rule does two jobs. `js/audit.js` reserves a leading
+ * underscore for the index files that sit in the same folder as the receipts,
+ * and requiring an alphanumeric first character also makes `.` and `..` — the
+ * two names that are not names at all — impossible.
+ *
+ * **Looser than the client in one way, deliberately.** `validateUsername`
+ * requires at least three characters; this does not. That minimum is a typing
+ * rule for cadets on phones, not a safety rule, and a server that refuses a
+ * harmless two-character username is refusing a roster the app could have
+ * written. What is enforced here is only what makes a username safe as a
+ * filename and unambiguous as a key.
+ */
+var USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+
+/**
+ * The most one account record may weigh.
+ *
+ * Every account lives in the single `users.json`, which is read on **every
+ * authenticated request in the detachment** by `findAccount`. So an oversized
+ * record is not a tidiness problem: it is a tax on every sign-in, every screen
+ * and every submission, paid by everyone.
+ *
+ * This is the real bound on what `accountCreate` will store, and it is a cap
+ * rather than a field whitelist on purpose. A whitelist that silently dropped
+ * anything unrecognised would, at the next client release that adds a roster
+ * field, lose it without a word — and this deployment is pasted by hand and
+ * meant to be pasted once, so the client would be the only half that could
+ * change. A cap bounds the harm without deciding today what the roster is
+ * allowed to hold in a year.
+ */
+var MAX_ACCOUNT_BYTES = 2048;
+
+/**
+ * The checks a new account has to pass before it reaches the roster.
+ *
+ * All three of these were unchecked. `username` is the one that mattered: it
+ * becomes a receipt filename (`receipts/<requestId>/<username>.json`) and it is
+ * the exact key `anonymiseEverywhere` matches on when somebody is deleted, so
+ * a username with a slash or a duplicate of somebody else's shares or orphans
+ * records that are supposed to be one person's. `patchAccount` already refuses
+ * to *change* a username for that reason; nothing stopped one arriving wrong.
+ *
+ * Creation only. Deliberately not applied to an edit: a roster loaded before
+ * these checks existed may hold a username that would not pass one, and an
+ * edit that refuses itself over a field it is not changing would make those
+ * accounts unmaintainable.
+ */
+function checkNewAccount(users, account) {
+  var id = String(account.id || '');
+  if (!ID_PATTERN.test(id)) {
+    return { error: 'That account has no valid id.' };
+  }
+  var username = String(account.username || '');
+  if (!USERNAME_PATTERN.test(username)) {
+    return {
+      error: 'A username is up to 32 characters of lowercase letters, numbers, dots, dashes '
+        + 'or underscores, starting with a letter or a number, because feedback records are '
+        + 'filed under it.'
+    };
+  }
+  for (var i = 0; i < users.length; i++) {
+    if (String(users[i].id || '') === id) {
+      return { error: 'That account id is already on the roster.' };
+    }
+    if (String(users[i].username || '').toLowerCase() === username.toLowerCase()) {
+      return {
+        error: username + ' is already somebody\'s username. Feedback is filed under it, '
+          + 'so two accounts cannot share one.'
+      };
+    }
+  }
+  return null;
+}
+
+/** Roles as an array of roles, or a reason it is not one. */
+function checkRoles(account) {
+  var roles = account.roles;
+  if (roles === undefined || roles === null) return null;
+  if (!(roles instanceof Array)) return { error: 'That account\'s roles are not a list.' };
+  for (var i = 0; i < roles.length; i++) {
+    if (KNOWN_ROLES.indexOf(String(roles[i])) === -1) {
+      return { error: '\'' + roles[i] + '\' is not a role this detachment has.' };
+    }
+  }
+  return null;
+}
+
+/** A record small enough to sit in the roster everybody reads. */
+function checkAccountSize(account) {
+  var text;
+  try {
+    text = JSON.stringify(account);
+  } catch (err) {
+    return { error: 'That account could not be stored.' };
+  }
+  if (byteLength(text || '') > MAX_ACCOUNT_BYTES) {
+    return { error: 'That account record is too large to store.' };
+  }
+  return null;
+}
+
 function addAccount(users, account) {
   if (!account || !normaliseEmail(account.email)) return { error: 'That account has no email address.' };
   var email = normaliseEmail(account.email);
@@ -1554,6 +1923,12 @@ function addAccount(users, account) {
       return { error: email + ' is already on the roster.' };
     }
   }
+  var named = checkNewAccount(users, account);
+  if (named) return named;
+  var roled = checkRoles(account);
+  if (roled) return roled;
+  var sized = checkAccountSize(account);
+  if (sized) return sized;
   account.email = email;
   account.createdAt = account.createdAt || new Date().toISOString();
   account.updatedAt = new Date().toISOString();
@@ -1609,6 +1984,16 @@ function patchAccount(users, id, patch) {
     return found;
   });
   if (!found) return { error: 'That account no longer exists.' };
+
+  // Checked on the merged record rather than on the patch, because `roles` is
+  // replaced wholesale and the result is what everybody reads. Deliberately
+  // only these two of the three creation checks: a username or an id that
+  // would not pass today's rule may already be on the roster, and an edit that
+  // refused itself over a field it is not touching would strand that account.
+  var roled = checkRoles(found);
+  if (roled) return roled;
+  var sized = checkAccountSize(found);
+  if (sized) return sized;
 
   var email = normaliseEmail(found.email);
   for (var i = 0; i < next.length; i++) {
@@ -1736,6 +2121,12 @@ function removeAccount(root, actor, id) {
       severe: true
     }, actor);
 
+    // The account is gone, so its sign-in marker is a record of somebody who
+    // is not on the roster. Dropped for the same reason the deletion
+    // anonymises their records, and it is also what keeps the marker folder
+    // bounded by roster size rather than by everyone who has ever been on it.
+    forgetSeen(root, id);
+
     return json({ ok: true, anonymised: scrubbed });
   } finally {
     lock.releaseLock();
@@ -1854,7 +2245,7 @@ function appendAudit(root, entry, account) {
   var at = new Date().toISOString();
   var id = 'aud_' + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
 
-  writeJson(root, ['audit', at.slice(0, 7)], id + '.json', {
+  var record = {
     schemaVersion: 4,
     id: id,
     action: String(entry.action || 'unknown'),
@@ -1866,8 +2257,127 @@ function appendAudit(root, entry, account) {
     detail: entry.detail || null,
     severe: Boolean(entry.severe),
     viaProxy: true
-  });
+  };
+  // Set only by `appendClientAudit`, and only for an action this build of the
+  // proxy did not recognise. Absent on every entry the script writes itself.
+  if (entry.unrecognised === true) record.unrecognised = true;
+
+  writeJson(root, ['audit', at.slice(0, 7)], id + '.json', record);
   return json({ ok: true, id: id });
+}
+
+/**
+ * Actions a client may ask to have recorded, and whether each is severe.
+ *
+ * Severity is taken from here rather than from the request. A caller that can
+ * choose its own severity can file a deletion as routine, and the viewer's
+ * highlighting is the thing a commander scans.
+ *
+ * All four are maintenance actions, reachable in the app only when
+ * `canDoMaintenance()` is true, which is `!usingProxy()` — so in the mode every
+ * install actually runs, **nothing legitimately posts `recordAudit` at all.**
+ * That is why this table looks so short, and it is the reason the action needed
+ * a guard: the one write surface with no honest caller was accepting any action
+ * name, any summary and any detail from any instructor.
+ */
+var CLIENT_AUDIT_ACTIONS = {
+  'database.exported_anonymised': false,
+  'database.imported': true,
+  'database.wiped': true,
+  'database.reindexed': false
+};
+
+/**
+ * Actions this script writes itself, which a client may therefore never claim.
+ *
+ * Without this, an instructor could post a `response.deleted` entry for a
+ * response nobody touched, or an `account.roles.changed` for a grant that never
+ * happened. The actor is stamped from the token so the row would carry their
+ * own name — but the log is read to establish what happened, not only who was
+ * there, and rows that describe events that did not occur are worse than a
+ * missing row.
+ *
+ * `tests/unit/proxy.test.mjs` checks this list against the script's own
+ * `appendAudit` call sites in both directions, so it cannot drift from them.
+ */
+var SERVER_AUDIT_ACTIONS = {
+  'response.deleted': true,
+  'request.deleted': true,
+  'account.created': true,
+  'account.updated': true,
+  'account.roles.changed': true,
+  'account.deleted': true,
+  'account.first_signin': true,
+  'account.identity.changed': true,
+  'roster.rollover': true
+};
+
+/** The shape of an action name: lowercase dotted segments, two to four deep. */
+var AUDIT_ACTION_SHAPE = /^[a-z][a-z0-9]*(\.[a-z0-9_]+){1,3}$/;
+
+/**
+ * One audit entry, as asked for by a client.
+ *
+ * **Why an unrecognised action is accepted rather than refused.** A strict
+ * allowlist would freeze the audit vocabulary at this paste. The client ships
+ * whenever it likes and the proxy is pasted by hand; a 1.6 release that adds a
+ * recorded action would find its entries rejected by a server nobody can
+ * conveniently update, and the failure would look like the log working. So a
+ * well-formed unknown action is written, marked `unrecognised: true`, and
+ * cannot claim severity. That marker is the difference between "the log has a
+ * row this build did not know about" and "the log has whatever an instructor
+ * felt like putting in it".
+ *
+ * What is refused outright: a malformed action name, and any action the script
+ * writes itself. What is clamped: every free-text field, and the detail object,
+ * which is the one field with no shape at all. The body cap in `doPost` already
+ * bounds a single post; these bound what reaches the log, which is read back
+ * one document at a time.
+ */
+function appendClientAudit(root, entry, account) {
+  if (!entry || typeof entry !== 'object') return fail('That audit entry is missing.');
+
+  var action = String(entry.action || '');
+  if (!AUDIT_ACTION_SHAPE.test(action)) return fail('That is not an audit action.');
+  if (SERVER_AUDIT_ACTIONS[action] === true) {
+    return fail('That kind of entry is recorded by this proxy, not by the app.');
+  }
+
+  var known = Object.prototype.hasOwnProperty.call(CLIENT_AUDIT_ACTIONS, action);
+  return appendAudit(root, {
+    action: action,
+    summary: clampText(entry.summary, 500),
+    target: entry.target ? clampText(entry.target, 200) : null,
+    reason: entry.reason ? clampText(entry.reason, 500) : null,
+    detail: smallDetail(entry.detail),
+    severe: known ? CLIENT_AUDIT_ACTIONS[action] : false,
+    unrecognised: known ? false : true
+  }, account);
+}
+
+/** Text as the log will hold it: a string, and not an unbounded one. */
+function clampText(value, max) {
+  var text = String(value === null || value === undefined ? '' : value);
+  return text.length > max ? text.slice(0, max) + '\u2026' : text;
+}
+
+/**
+ * A detail object small enough to keep, or a note that there was one.
+ *
+ * Dropped rather than truncated, because half a JSON object in a log field
+ * reads as data and is not. The replacement says why the field is empty, which
+ * is the thing somebody reading the row needs to know.
+ */
+function smallDetail(detail) {
+  if (!detail || typeof detail !== 'object') return null;
+  try {
+    var text = JSON.stringify(detail);
+    if (!text) return null;
+    if (text.length > 2000) return { omitted: 'the detail was too large to record' };
+    return JSON.parse(text);
+  } catch (err) {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ *

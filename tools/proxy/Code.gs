@@ -81,7 +81,7 @@ var PROXY_VERSION = '1.5.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = 'f153e0df';
+var BUILD = 'd0a1470f';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
@@ -300,6 +300,11 @@ var ACTIONS = {
   accountUpdate:  ['admin'],
   accountDelete:  ['admin'],
   rollover:       ['admin'],
+  // Destroys records, so: administrators only, and never reachable from a read
+  // path. Nothing in the app calls it yet — the 1.6 staff screens do — and that
+  // is deliberate. The capability has to exist before the proxy freezes; the
+  // decision to run it does not.
+  auditPrune:     ['admin'],
   recordAudit:    ['instructor', 'cadre', 'commander', 'admin']
 };
 
@@ -360,6 +365,13 @@ function config() {
     // the deployment is pasted by hand and is meant to be pasted once, and a
     // detachment that needs it switched either way must not need a developer.
     identityPinning: String(props.getProperty('IDENTITY_PINNING') || '').trim().toLowerCase(),
+    // Optional, default 24. The months of audit history `auditPrune` keeps.
+    // A property and not a constant for the same reason as the line above: the
+    // deployment is pasted by hand and meant to be pasted once, and of
+    // everything in this file the retention figure is the most likely to be
+    // argued with later — by a detachment, by AFROTC, or by a records
+    // schedule. The mechanism belongs in the paste; the number does not.
+    auditRetentionMonths: retentionMonths(props.getProperty('AUDIT_RETENTION_MONTHS')),
   };
 }
 
@@ -525,6 +537,7 @@ function doPost(e) {
       };
     });
     if (body.action === 'recordAudit') return appendClientAudit(root, body.entry, account);
+    if (body.action === 'auditPrune') return pruneAudit(root, account, body.preview === true);
 
     // --- 5. the one student write ---------------------------------------
     // Explicit rather than a fall-through: an action added to ACTIONS and not
@@ -2309,7 +2322,8 @@ var SERVER_AUDIT_ACTIONS = {
   'account.deleted': true,
   'account.first_signin': true,
   'account.identity.changed': true,
-  'roster.rollover': true
+  'roster.rollover': true,
+  'audit.pruned': true
 };
 
 /** The shape of an action name: lowercase dotted segments, two to four deep. */
@@ -2378,6 +2392,178 @@ function smallDetail(detail) {
   } catch (err) {
     return null;
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * audit retention
+ *
+ * Decided with the user 14 Dec 2026: **24 months, pruned once a year at the
+ * academic-year boundary.** Both halves of that matter, and for different
+ * reasons.
+ *
+ * **Why 24 months.** It is how long someone is an instructor here, and how long
+ * cadre are actively teaching. So the log covers the whole of a current staff
+ * member's time at the detachment — which is the question the log is actually
+ * read to answer, since every severe row names a person and the point of
+ * keeping it is being able to go back over what that person did. A shorter
+ * window starts losing the beginning of a tenure that has not ended.
+ *
+ * **Why the number is a floor and not an average.** An annual prune cutting at
+ * "two academic years" would leave exactly 12 months on the day it ran, so for
+ * most of the year the log would hold less than a tenure. The cut therefore
+ * goes back one further: the July on or before 24 months ago. Retention is
+ * 24 months at its thinnest, ~36 at its fullest, and never under 24.
+ *
+ * **Why the boundary is July and not the day the prune runs.** A rolling
+ * month-exact cut falls mid-year and takes the previous summer's rollover and
+ * end-of-year role grants with it — the period an inspection asks about. The
+ * academic year is also the only retention rule a staff member can picture;
+ * nobody can picture a rolling 24-month window. `currentSchoolYear` in
+ * js/config.js starts the year on 1 July, and this matches it.
+ *
+ * **What pruning is not: the fix for a slow audit read.** Stage 2c made
+ * `readAudit` flat in the number of months — the same two round trips for three
+ * months or twenty-four — so an unread old month now costs one entry in a map
+ * and nothing else. The read cost is entries inside the window the client asks
+ * for, at ~67 ms each, and that lever is `loadAudit(12)` / `loadAudit(24)` in
+ * js/views/admin.js, which ships freely with a cache bump. Pruning is a records
+ * decision. If it ever gets described as a performance fix, the performance
+ * problem will go unfixed.
+ * ------------------------------------------------------------------ */
+
+/** The retention floor, in months. Below this the log stops covering a tenure. */
+var MIN_RETENTION_MONTHS = 12;
+var DEFAULT_RETENTION_MONTHS = 24;
+var MAX_RETENTION_MONTHS = 120;
+
+/**
+ * Months trashed in one call.
+ *
+ * A bound on the call, not a policy: a detachment arriving at this after years
+ * with no pruning should not discover the ceiling by timing out halfway
+ * through. What is left over is reported, and running it again finishes the
+ * job.
+ */
+var MAX_PRUNED_MONTHS = 36;
+
+/** A month folder, exactly as `appendAudit` names them. */
+var AUDIT_MONTH_SHAPE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+function retentionMonths(raw) {
+  var months = Math.floor(Number(raw));
+  if (!isFinite(months) || months <= 0) return DEFAULT_RETENTION_MONTHS;
+  if (months < MIN_RETENTION_MONTHS) return MIN_RETENTION_MONTHS;
+  if (months > MAX_RETENTION_MONTHS) return MAX_RETENTION_MONTHS;
+  return months;
+}
+
+/**
+ * The oldest month to keep, as a `yyyy-MM` key. Everything before it goes.
+ *
+ * Integer arithmetic on a month counter rather than `setMonth` on a Date, for
+ * the reason spelled out on `auditMonthKeys`: stepping a Date back by months
+ * repeats a month and drops one whenever a shorter month cannot hold the day,
+ * and here that error would delete a month it was asked to keep.
+ *
+ * UTC, because `appendAudit` files under `at.slice(0, 7)` of an ISO timestamp.
+ * `currentSchoolYear` in js/config.js is local time, so the two disagree for a
+ * few hours around 1 July. That is harmless in this direction — the cut is a
+ * whole year away from anything a staff screen is reasoning about — and the
+ * alternative is a proxy whose idea of a month differs from the folder names it
+ * is reading.
+ *
+ * `from` exists only so this is testable on a fixed date, the same way
+ * `auditMonthKeys` takes one.
+ */
+function auditCutMonth(months, from) {
+  var now = from || new Date();
+  var counter = now.getUTCFullYear() * 12 + now.getUTCMonth() - months;
+  var year = Math.floor(counter / 12);
+  var month = counter - year * 12;
+  // Round down to the academic-year boundary. July is month 6.
+  if (month < 6) year -= 1;
+  return year + '-07';
+}
+
+/**
+ * Trashes audit months outside the retention window. Administrators only.
+ *
+ * **Trashed, not deleted.** Drive keeps a trashed folder for 30 days, so a
+ * prune run against the wrong retention figure is recoverable by the one person
+ * who holds the account. Permanent deletion is not something this script should
+ * be able to do at all.
+ *
+ * **The entry is written after the trashing, not before.** If the write fails,
+ * the log is missing a row describing a prune that happened — bad. If the order
+ * were reversed and the trashing failed, the log would hold a row describing a
+ * prune that did not — worse, and the thing `SERVER_AUDIT_ACTIONS` exists to
+ * prevent a client doing deliberately. So the entry names the months that were
+ * really trashed, counted after the fact.
+ *
+ * **No lock.** Nothing here touches a shared document: the current month is
+ * never inside the window, so a concurrent `appendAudit` cannot collide with
+ * it, and two administrators pruning at once trash the same folders
+ * idempotently. Taking submit's lock to delete year-old records would be a cost
+ * with no guarantee attached.
+ */
+function pruneAudit(root, account, preview) {
+  var cfg = config();
+  var cut = auditCutMonth(cfg.auditRetentionMonths);
+  var home = findFolder(root, ['audit']);
+  if (!home) return json({ ok: true, before: cut, months: [], remaining: 0 });
+
+  var doomed = [];
+  var children = home.getFolders();
+  while (children.hasNext()) {
+    var child = children.next();
+    var name = child.getName();
+    // Anything not shaped like a month is left alone. A folder in here that
+    // this script did not create is somebody else's, and a prune is not the
+    // place to find out what it was.
+    if (!AUDIT_MONTH_SHAPE.test(name)) continue;
+    if (name >= cut) continue;
+    doomed.push(child);
+  }
+  doomed.sort(function (a, b) { return a.getName() < b.getName() ? -1 : 1; });
+
+  var names = [];
+  for (var i = 0; i < doomed.length; i++) names.push(doomed[i].getName());
+
+  // The same answer without the consequences, so a screen can say what a prune
+  // would take before anybody presses it. Deliberately counts months and not
+  // entries: counting entries means listing every folder it is about to
+  // delete, which is the one read nobody needs.
+  if (preview) {
+    return json({
+      ok: true, preview: true, before: cut, months: names,
+      retentionMonths: cfg.auditRetentionMonths
+    });
+  }
+
+  var pruned = [];
+  for (var p = 0; p < doomed.length && pruned.length < MAX_PRUNED_MONTHS; p++) {
+    doomed[p].setTrashed(true);
+    pruned.push(doomed[p].getName());
+  }
+
+  // Nothing to do is the normal outcome, eleven years out of twelve. It must
+  // not leave a row: an audit log that records every time somebody looked at
+  // the audit log buries the rows that matter.
+  if (!pruned.length) return json({ ok: true, before: cut, months: [], remaining: 0 });
+
+  appendAudit(root, {
+    action: 'audit.pruned',
+    summary: 'Removed ' + pruned.length + ' month' + (pruned.length === 1 ? '' : 's')
+      + ' of audit history, everything before ' + cut,
+    target: null,
+    detail: { before: cut, months: pruned, retentionMonths: cfg.auditRetentionMonths },
+    severe: true
+  }, account);
+
+  return json({
+    ok: true, before: cut, months: pruned,
+    remaining: doomed.length - pruned.length
+  });
 }
 
 /* ------------------------------------------------------------------ *

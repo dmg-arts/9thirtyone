@@ -765,5 +765,66 @@ check('the identity pin is off unless the deployment asks for it', () => {
   }
 });
 
+/*
+ * Audit retention, source-checked for the four things running it cannot show:
+ * that a prune is recoverable, that it costs nobody else anything, that it
+ * never describes more than it did, and that the number can be changed without
+ * another paste.
+ */
+check('a prune trashes, so a wrong retention figure is recoverable for 30 days', () => {
+  const fn = SOURCE.slice(SOURCE.indexOf('function pruneAudit'));
+  const body = fn.slice(0, fn.indexOf('\n/* ---'));
+  if (!/setTrashed\(true\)/.test(body)) {
+    throw new Error('the prune no longer trashes — if it deletes outright, a prune run against '
+      + 'the wrong window cannot be undone by anybody');
+  }
+  if (/\.removeFolder\(|Drive\.Files\.remove|files\.delete/.test(body)) {
+    throw new Error('the prune can now delete permanently');
+  }
+});
+
+check('a prune takes no lock, so deleting old records cannot stall a submission', () => {
+  const fn = SOURCE.slice(SOURCE.indexOf('function pruneAudit'));
+  const body = fn.slice(0, fn.indexOf('\n/* ---'));
+  // Without this the check passes on an empty slice — a renamed or deleted
+  // function would read as "holds no lock" rather than as a broken check.
+  if (!/doomed\[p\]\.setTrashed/.test(body)) {
+    throw new Error('pruneAudit is not where this check looks, so it proves nothing');
+  }
+  if (/waitLock|getScriptLock/.test(body)) {
+    throw new Error('the prune now holds the lock that decides how many cadets can submit at '
+      + 'once, for work that touches no shared document');
+  }
+});
+
+check('the prune records what it trashed, after trashing it', () => {
+  // The other order writes a row describing a prune that may not have happened,
+  // which is the exact failure SERVER_AUDIT_ACTIONS exists to stop a client
+  // causing on purpose.
+  const fn = SOURCE.slice(SOURCE.indexOf('function pruneAudit'));
+  const body = fn.slice(0, fn.indexOf('\n/* ---'));
+  const trash = body.indexOf('setTrashed(true)');
+  const record = body.indexOf('appendAudit(root, {');
+  if (trash < 0 || record < 0) throw new Error('one of the two is no longer there');
+  if (record < trash) throw new Error('the entry is written before the months are trashed');
+});
+
+check('the retention window is a Script Property, and has a floor', () => {
+  if (!/auditRetentionMonths: retentionMonths\(props\.getProperty\('AUDIT_RETENTION_MONTHS'\)/
+    .test(SOURCE)) {
+    throw new Error('retention is no longer read from a Script Property, so changing 24 months '
+      + 'needs another paste of a file that is meant to be pasted once');
+  }
+  if (!/months < MIN_RETENTION_MONTHS\) return MIN_RETENTION_MONTHS/.test(SOURCE)) {
+    throw new Error('a mistyped property can now cut the log below the floor');
+  }
+});
+
+check('pruning the audit log is admin-only', () => {
+  if (!/auditPrune:\s*\['admin'\]/.test(SOURCE)) {
+    throw new Error('auditPrune is no longer administrators only');
+  }
+});
+
 console.log(failures ? `\n${failures} proxy check(s) failed.` : '\nAll proxy checks passed.');
 process.exit(failures ? 1 : 0);

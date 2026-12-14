@@ -642,6 +642,68 @@ check('recording a sign-in is paid once, holds no lock, and is flat in the roste
     + `no lock held, flat from 45 accounts to 450`);
 });
 
+check('pruning the audit log is one pass, holds no lock, and is flat in the roster', () => {
+  // An annual administrator action, so the absolute number barely matters —
+  // but two properties do, and both are the kind that only a cost model
+  // catches.
+  //
+  //   - **No lock.** This deletes a year-old records folder. If it took
+  //     `submit`'s lock to do it, one administrator tidying up in July would
+  //     stand in front of every cadet trying to submit.
+  //   - **One pass, not one walk per month.** The months are found by a single
+  //     enumeration of `audit`'s children — the same change stage 2c made to
+  //     the read — so the cost is one listing plus one trash per month, and a
+  //     detachment with ten years of history pays ten years' trashing and not
+  //     ten years of folder lookups.
+  const measure = (cadets, years = 6) => {
+    const proxy = detachment(cadets);
+    for (let y = 2015; y < 2015 + years; y++) {
+      proxy.root.put(['audit', `${y}-03`], `aud_${y}.json`, {
+        schemaVersion: 4, id: `aud_${y}`, action: 'account.created',
+        at: `${y}-03-15T00:00:00.000Z`, actor: { username: 'admin' }, severe: false,
+      });
+    }
+    resetOps();
+    proxy.lockedOps.length = 0;
+    const out = proxy.post({ action: 'auditPrune', idToken: as('admin') });
+    if (!out.ok) throw new Error(`the prune was refused: ${out.error}`);
+    if (out.months.length !== years) {
+      throw new Error(`${out.months.length} months pruned, expected ${years} — the fixture is `
+        + 'wrong and every number below is measuring nothing');
+    }
+    return { ops: ops(), locked: proxy.lockedOps.length };
+  };
+
+  const small = measure(45);
+  const large = measure(450);
+
+  if (small.locked !== 0) {
+    throw new Error(`the prune took the script lock ${small.locked} time(s) — that is the gate `
+      + 'every cadet queues behind to submit, held to delete year-old records');
+  }
+  if (small.ops !== large.ops) {
+    throw new Error(`pruning costs ${small.ops} operations at 45 accounts and ${large.ops} at `
+      + '450 — it must not touch the roster at all');
+  }
+  // 16 for six months, measured, and the split is the point: 3 to read the
+  // roster for the caller's roles, 2 to find `audit` and enumerate it, 6 to
+  // trash the six months, and 5 to write the one entry that records the run
+  // (the month folder it lands in has to be created first).
+  if (small.ops > 16) {
+    throw new Error(`${small.ops} operations to prune six months, budget 16`);
+  }
+  // The number that actually matters. Each extra month costs exactly one
+  // trashing and nothing else — no second lookup, no listing of the folder
+  // being deleted. A walk per month would show up here as 2 or 3.
+  const perMonth = (measure(45, 10).ops - small.ops) / 4;
+  if (perMonth !== 1) {
+    throw new Error(`each extra month costs ${perMonth} operations, not 1 — the months are being `
+      + 'walked rather than enumerated once');
+  }
+  console.log(`       pruning six months: ${small.ops} operations, 1 per extra month, `
+    + 'no lock held, flat from 45 accounts to 450');
+});
+
 check('altering one account costs the same at 45 accounts as at 450', () => {
   // Added 10 Dec 2026, when the staging sitting started exercising account
   // edits and this path turned out to have no ceiling at all.

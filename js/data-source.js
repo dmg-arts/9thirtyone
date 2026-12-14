@@ -860,6 +860,7 @@ const SERVER_RECORDED_AUDIT = new Set([
   'account.first_signin',
   'account.identity.changed',
   'roster.rollover',
+  'audit.pruned',
 ]);
 
 export async function writeAudit(entry) {

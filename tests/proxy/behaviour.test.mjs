@@ -26,7 +26,7 @@ const check = (label, fn) => {
 };
 
 /** A detachment with one of everything, and a token per person. */
-function detachment(extraAccounts = []) {
+function detachment(extraAccounts = [], properties = {}) {
   const people = [
     account('cadet', 'cadet@x.edu', ['student']),
     account('instructor', 'instructor@x.edu', ['instructor']),
@@ -38,7 +38,7 @@ function detachment(extraAccounts = []) {
   const tokens = {};
   for (const person of people) tokens[`tok-${person.username}`] = validToken(person.email);
 
-  const proxy = createProxy({ tokens });
+  const proxy = createProxy({ tokens, properties });
   seedRoster(proxy.root, people);
 
   // One request in each space, all addressed to every AS200 cadet.
@@ -2907,6 +2907,188 @@ check('a field this proxy has never heard of is kept, not dropped', () => {
   if (!out.ok) throw new Error(out.error);
   const stored = proxy.root.read(['users'], 'users.json').users.find((u) => u.id === 'usr_added');
   if (stored.flight !== 'Bravo') throw new Error('an unrecognised field was dropped in silence');
+});
+
+/* ------------------------------------------------------------------ *
+ * audit retention
+ *
+ * 24 months, pruned once a year at the July boundary. The arithmetic is pinned
+ * on fixed dates rather than on today's, for the reason `auditMonthKeys`
+ * already records: a date-dependent check passes for most of the year and then
+ * does not, which is the same as no check at all.
+ * ------------------------------------------------------------------ */
+
+/** The live month folders under `audit`, oldest first. */
+const auditMonths = (proxy) => [...proxy.root.path(['audit']).folders.values()]
+  .filter((folder) => !folder.trashed).map((folder) => folder.getName()).sort();
+
+const thisMonth = () => new Date().toISOString().slice(0, 7);
+
+/** A detachment with one audit entry in each of the given months. */
+function withHistory(months, properties = {}) {
+  const proxy = detachment([], properties);
+  for (const month of months) {
+    proxy.root.put(['audit', month], `aud_${month.replace('-', '')}.json`, {
+      schemaVersion: 4, id: `aud_${month}`, action: 'account.created',
+      at: `${month}-15T00:00:00.000Z`, actor: { username: 'admin' }, severe: false,
+    });
+  }
+  return proxy;
+}
+
+const prune = (proxy, extra = {}) =>
+  proxy.post({ action: 'auditPrune', idToken: as('admin'), ...extra });
+
+check('the cut lands on a July and never leaves less than the retention window', () => {
+  const proxy = detachment();
+  const cut = (months, iso) => proxy.sandbox.auditCutMonth(months, new Date(iso));
+
+  // Thinnest case: pruning in July keeps exactly 24 months.
+  if (cut(24, '2028-07-01T00:00:00Z') !== '2026-07') {
+    throw new Error(`a July prune cut at ${cut(24, '2028-07-01T00:00:00Z')}, not 2026-07`);
+  }
+  // Through the rest of the year the cut does not move, so the window is
+  // fuller and never thinner.
+  for (const [iso, expected] of [
+    ['2028-12-31T23:59:59Z', '2026-07'],
+    ['2029-03-15T00:00:00Z', '2026-07'],
+    ['2029-06-30T00:00:00Z', '2026-07'],
+  ]) {
+    if (cut(24, iso) !== expected) {
+      throw new Error(`${iso} cut at ${cut(24, iso)}, not ${expected}`);
+    }
+  }
+  // Every cut is a July, for any figure — including one that is not a whole
+  // number of years, and on the month-ends that break Date arithmetic.
+  for (const months of [12, 18, 24, 30, 36, 13]) {
+    for (const iso of ['2028-01-31T00:00:00Z', '2028-02-29T00:00:00Z', '2028-07-31T00:00:00Z']) {
+      const key = cut(months, iso);
+      if (!/^\d{4}-07$/.test(key)) throw new Error(`${months} months from ${iso} cut at ${key}`);
+    }
+  }
+  // And the kept window is never shorter than asked for, in any month.
+  for (let m = 0; m < 12; m++) {
+    const now = new Date(Date.UTC(2029, m, 15));
+    const [year, month] = proxy.sandbox.auditCutMonth(24, now).split('-').map(Number);
+    const gap = (now.getUTCFullYear() * 12 + now.getUTCMonth()) - (year * 12 + (month - 1));
+    if (gap < 24) throw new Error(`month ${m + 1} kept only ${gap} months`);
+    if (gap > 36) throw new Error(`month ${m + 1} kept ${gap} months, over a year of slack`);
+  }
+});
+
+check('months outside the window go and the rest stay', () => {
+  const proxy = withHistory(['2019-01', '2024-03', thisMonth()]);
+  const out = prune(proxy);
+  if (!out.ok) throw new Error(out.error);
+  const left = auditMonths(proxy);
+  if (left.includes('2019-01') || left.includes('2024-03')) {
+    throw new Error(`history outside the window survived: ${left.join(', ')}`);
+  }
+  if (!left.includes(thisMonth())) throw new Error('the current month was trashed');
+  if (!out.months.includes('2019-01')) throw new Error('the reply did not name what it took');
+  if (!/^\d{4}-07$/.test(out.before)) throw new Error(`before was ${out.before}`);
+});
+
+check('a preview takes nothing', () => {
+  const proxy = withHistory(['2019-01', thisMonth()]);
+  const out = prune(proxy, { preview: true });
+  if (!out.ok || out.preview !== true) throw new Error('a preview did not answer as one');
+  if (!out.months.includes('2019-01')) throw new Error('a preview did not say what it would take');
+  if (!auditMonths(proxy).includes('2019-01')) throw new Error('a preview trashed a month');
+  if (auditEntries(proxy).some((e) => e.action === 'audit.pruned')) {
+    throw new Error('a preview wrote an audit entry');
+  }
+});
+
+check('a folder that is not a month is never touched', () => {
+  // A prune is not the place to find out what somebody else put in here.
+  const proxy = withHistory(['2019-01', thisMonth()]);
+  proxy.root.put(['audit', 'notes'], 'keep.json', { note: 'not a month' });
+  if (!prune(proxy).ok) throw new Error('the prune failed');
+  if (!auditMonths(proxy).includes('notes')) throw new Error('an unrecognised folder was trashed');
+});
+
+check('nothing to prune leaves no row', () => {
+  // The normal outcome, eleven years in twelve. A log that records every time
+  // somebody looked at the log buries the rows that matter.
+  const proxy = withHistory([thisMonth()]);
+  const out = prune(proxy);
+  if (!out.ok) throw new Error(out.error);
+  if (out.months.length) throw new Error(`it claimed to prune ${out.months.join(', ')}`);
+  if (auditEntries(proxy).some((e) => e.action === 'audit.pruned')) {
+    throw new Error('an empty prune wrote an entry');
+  }
+});
+
+check('the prune records what it really trashed, and survives its own run', () => {
+  const proxy = withHistory(['2019-01', '2019-02', thisMonth()]);
+  const out = prune(proxy);
+  if (!out.ok) throw new Error(out.error);
+  const entries = auditEntries(proxy).filter((e) => e.action === 'audit.pruned');
+  if (entries.length !== 1) throw new Error(`${entries.length} prune entries, expected 1`);
+  const [entry] = entries;
+  if (!entry.severe) throw new Error('destroying records was filed as routine');
+  if (entry.actor.username !== 'admin') throw new Error('the actor was not the caller');
+  if (entry.detail.months.length !== 2) throw new Error('the entry miscounted the months');
+  if (entry.detail.retentionMonths !== 24) throw new Error('the entry did not say the window');
+  // The row lands in the current month, which is never inside the window — so
+  // the one entry that explains the gap cannot be taken by the run that made it.
+  const paths = Object.keys(proxy.root.snapshot());
+  if (!paths.some((path) => path.startsWith(`audit/${thisMonth()}/`))) {
+    throw new Error('the prune entry is not in the current month');
+  }
+});
+
+check('the retention window comes from a Script Property', () => {
+  // The point of the property: the number is the part most likely to be argued
+  // with later, and the proxy is pasted by hand and meant to be pasted once.
+  const wide = withHistory(['2019-01'], { AUDIT_RETENTION_MONTHS: '120' });
+  const out = prune(wide);
+  if (!out.ok) throw new Error(out.error);
+  if (out.months.length) throw new Error('a ten-year window still pruned 2019');
+  const tight = withHistory(['2019-01'], { AUDIT_RETENTION_MONTHS: '12' });
+  if (!prune(tight).months.length) throw new Error('a twelve-month window pruned nothing');
+});
+
+check('a retention figure that would gut the log is refused, not obeyed', () => {
+  // Below twelve months the log stops covering the current academic year, and
+  // `priorRolloverThisYear` reads twelve months back to stop an administrator
+  // running the year rollover twice.
+  const proxy = detachment();
+  for (const raw of ['0', '-6', '3', 'soon', '', null]) {
+    const months = proxy.sandbox.retentionMonths(raw);
+    if (months < 12) throw new Error(`"${raw}" became a ${months}-month window`);
+  }
+  if (proxy.sandbox.retentionMonths('99999') > 120) throw new Error('an unbounded window was taken');
+  if (proxy.sandbox.retentionMonths(null) !== 24) throw new Error('the default is not 24 months');
+});
+
+check('pruning is refused to everyone but an administrator', () => {
+  const proxy = withHistory(['2019-01', thisMonth()]);
+  for (const who of ['cadet', 'instructor', 'cadre', 'commander']) {
+    const out = proxy.post({ action: 'auditPrune', idToken: as(who) });
+    if (out.ok) throw new Error(`${who} pruned the audit log`);
+  }
+  if (!auditMonths(proxy).includes('2019-01')) {
+    throw new Error('a refused prune still trashed a month');
+  }
+  // And the administrator can, which is what stops this passing against a proxy
+  // that simply has no such action — it did, when it was first written.
+  if (!prune(proxy).ok) throw new Error('an administrator could not prune either');
+});
+
+check('one call is bounded, and says what it did not finish', () => {
+  const months = [];
+  for (let y = 1980; y < 2024; y++) months.push(`${y}-01`);   // 44, over the 36 ceiling
+  const proxy = withHistory(months.concat([thisMonth()]));
+  const out = prune(proxy);
+  if (!out.ok) throw new Error(out.error);
+  if (out.months.length !== 36) throw new Error(`one call took ${out.months.length} months`);
+  if (out.remaining !== months.length - 36) throw new Error(`remaining said ${out.remaining}`);
+  // Oldest first, so a second run finishes the job rather than starting a
+  // different one.
+  if (out.months[0] !== '1980-01') throw new Error(`it started at ${out.months[0]}`);
+  if (prune(proxy).remaining !== 0) throw new Error('a second run did not finish the job');
 });
 
 console.log(failures ? `\n${failures} behaviour check(s) failed.` : '\nAll proxy behaviour checks passed.');

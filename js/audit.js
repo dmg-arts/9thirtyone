@@ -66,6 +66,10 @@ export const AUDIT_LABELS = {
   // the difference gets established.
   'account.identity.changed': 'Google account changed',
   'roster.rollover': 'Academic year advanced',
+  // Written by the proxy when an administrator prunes the log to the
+  // retention window. Severe, and it is the one row that describes the
+  // absence of other rows — so it has to read as plainly as possible.
+  'audit.pruned': 'Audit history pruned',
   'database.exported_anonymised': 'Anonymised export',
   'database.imported': 'Backup imported',
   'database.wiped': 'All records deleted',

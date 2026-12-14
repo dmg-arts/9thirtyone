@@ -3091,5 +3091,271 @@ check('one call is bounded, and says what it did not finish', () => {
   if (prune(proxy).remaining !== 0) throw new Error('a second run did not finish the job');
 });
 
+/* ------------------------------------------------------------------ *
+ * identifying the author of an anonymous response
+ *
+ * The capability is intentional and stays. These checks are about *how* it is
+ * reached: that the ambient, exact, untraceable join is gone, and that the
+ * deliberate one still works, refuses without a reason, and leaves a row that
+ * does not itself name the person.
+ * ------------------------------------------------------------------ */
+
+/** One anonymous submission to the shared request, and its response id. */
+function answered(proxy = detachment()) {
+  const out = proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_shared', answers: { q1: 5 },
+  });
+  if (!out.ok) throw new Error(`the fixture could not submit: ${out.error}`);
+  return { proxy, responseId: out.responseId, submittedAt: out.submittedAt };
+}
+
+const identify = (proxy, extra = {}) => proxy.post({
+  action: 'identifyRespondent', idToken: as('admin'), requestId: 'req_shared',
+  reason: 'Requested in writing by OSI for case 2026-114.', ...extra,
+});
+
+check('a receipt no longer carries the timestamp that paired it to an answer', () => {
+  const { proxy } = answered();
+  const [[path, receipt]] = Object.entries(proxy.root.snapshot())
+    .filter(([k]) => k.startsWith('receipts/req_shared/'));
+  if (receipt.submittedAt !== undefined) {
+    throw new Error(`${path} still carries submittedAt, which is the exact join key`);
+  }
+  if (receipt.responseId === undefined) throw new Error('the deliberate link was not stored');
+});
+
+check('the response read hands over no way to pair an answer to a person', () => {
+  // The whole finding: `responses` returns both sets to any account with reach,
+  // and the receipt used to carry the identical millisecond string.
+  const { proxy } = answered();
+  // A receipt in the old shape, to prove the projection covers records already
+  // written rather than only new ones.
+  proxy.root.put(['receipts', 'req_shared'], 'legacy.json', {
+    schemaVersion: 4, requestId: 'req_shared', username: 'legacy',
+    submittedAt: '2026-11-02T18:04:09.441Z', viaProxy: true,
+  });
+  const out = proxy.post({ action: 'responses', idToken: as('instructor'), requestId: 'req_shared' });
+  if (!out.ok) throw new Error(out.error);
+  for (const receipt of out.receipts) {
+    if (receipt.submittedAt !== undefined) throw new Error('a receipt arrived with a timestamp');
+    if (receipt.responseId !== undefined) throw new Error('a receipt arrived with its link');
+  }
+  // And nothing else in the two payloads lines up either.
+  const responseValues = new Set(out.responses.flatMap((r) => Object.values(r).map(String)));
+  for (const receipt of out.receipts) {
+    for (const [key, value] of Object.entries(receipt)) {
+      if (key === 'requestId' || value === null) continue;
+      if (responseValues.has(String(value))) {
+        throw new Error(`receipt.${key} still appears in a response, so the join survives`);
+      }
+    }
+  }
+});
+
+check('a scrubbed receipt still comes back, so completion counts do not move', () => {
+  const { proxy } = answered();
+  proxy.post({ action: 'accountDelete', idToken: as('admin'), id: 'usr_cadet' });
+  const out = proxy.post({ action: 'responses', idToken: as('instructor'), requestId: 'req_shared' });
+  if (out.receipts.length !== 1) {
+    throw new Error(`${out.receipts.length} receipts after a deletion, expected 1 — dropping `
+      + 'username-less rows would quietly reduce "responses received"');
+  }
+  if (out.receipts[0].username !== null) throw new Error('the deleted name came back');
+});
+
+check('a commander or administrator can still identify an author, deliberately', () => {
+  const { proxy, responseId } = answered();
+  const out = identify(proxy, { responseId });
+  if (!out.ok) throw new Error(out.error);
+  if (out.username !== 'cadet') throw new Error(`it named ${out.username}`);
+  if (out.method !== 'link') throw new Error(`it matched by ${out.method}, expected the stored link`);
+  if (out.name !== 'cadet') throw new Error('it did not resolve the display name');
+});
+
+check('identifying an author leaves one severe row that does not name them', () => {
+  // Naming the respondent in the log would put the answer permanently in front
+  // of everybody who can read the log — a wider disclosure than the act.
+  const { proxy, responseId } = answered();
+  identify(proxy, { responseId });
+  const rows = auditEntries(proxy).filter((e) => e.action === 'response.identified');
+  if (rows.length !== 1) throw new Error(`${rows.length} rows, expected 1`);
+  const [row] = rows;
+  if (!row.severe) throw new Error('breaking anonymity was filed as routine');
+  if (row.actor.username !== 'admin') throw new Error('the actor was not the caller');
+  if (row.target !== responseId) throw new Error('the row does not say which response');
+  if (!/OSI/.test(String(row.reason))) throw new Error('the reason was not recorded');
+  const text = JSON.stringify(row);
+  if (/cadet/.test(text)) throw new Error('the row names the person it identified');
+});
+
+check('a reason is required, and "because" is not one', () => {
+  const { proxy, responseId } = answered();
+  for (const reason of [undefined, '', 'because', '   ', 'asked']) {
+    const out = proxy.post({
+      action: 'identifyRespondent', idToken: as('admin'), requestId: 'req_shared',
+      responseId, reason,
+    });
+    if (out.ok) throw new Error(`"${reason}" was accepted as a reason`);
+  }
+  if (auditEntries(proxy).some((e) => e.action === 'response.identified')) {
+    throw new Error('a refused identification still wrote a row');
+  }
+});
+
+check('an instructor cannot identify anybody, whatever they send', () => {
+  const { proxy, responseId } = answered();
+  for (const who of ['cadet', 'instructor', 'cadre']) {
+    const out = proxy.post({
+      action: 'identifyRespondent', idToken: as(who), requestId: 'req_shared', responseId,
+      reason: 'Requested in writing by OSI for case 2026-114.',
+    });
+    if (out.ok) throw new Error(`${who} identified an anonymous author`);
+  }
+  // A commander can, which is what stops this passing against a proxy with no
+  // such action at all.
+  const allowed = proxy.post({
+    action: 'identifyRespondent', idToken: as('commander'), requestId: 'req_shared', responseId,
+    reason: 'Requested in writing by OSI for case 2026-114.',
+  });
+  if (!allowed.ok) throw new Error(`a commander was refused: ${allowed.error}`);
+});
+
+check('an administrator cannot identify an author in a space they cannot read', () => {
+  // SPACE_ACCESS gives admin the shared space only, and the refusal must not
+  // confirm that the request exists.
+  const proxy = detachment();
+  const out = proxy.post({ action: 'submit', idToken: as('cadet'), requestId: 'req_commander', answers: { q1: 9 } });
+  const refused = proxy.post({
+    action: 'identifyRespondent', idToken: as('admin'), requestId: 'req_commander',
+    responseId: out.responseId, reason: 'Requested in writing by OSI for case 2026-114.',
+  });
+  if (refused.ok) throw new Error('an administrator reached into the commander space');
+  if (!/no longer exists/.test(refused.error)) {
+    throw new Error(`the refusal describes the space: ${refused.error}`);
+  }
+});
+
+check('a response from before the link existed is still traceable, by timestamp', () => {
+  // Det 752's whole existing history is in that shape, and a capability that
+  // only worked for feedback submitted after today would not serve its purpose.
+  const { proxy, responseId, submittedAt } = answered();
+  const [[path, receipt]] = Object.entries(proxy.root.snapshot())
+    .filter(([k]) => k.startsWith('receipts/req_shared/'));
+  delete receipt.responseId;
+  receipt.submittedAt = submittedAt;
+  proxy.root.put(['receipts', 'req_shared'], path.split('/').pop(), receipt);
+
+  const out = identify(proxy, { responseId });
+  if (!out.ok) throw new Error(out.error);
+  if (out.username !== 'cadet') throw new Error(`it named ${out.username}`);
+  if (out.method !== 'timestamp') throw new Error(`it matched by ${out.method}`);
+});
+
+check('two submissions in one millisecond are refused rather than guessed', () => {
+  const { proxy, responseId, submittedAt } = answered();
+  const [[path, receipt]] = Object.entries(proxy.root.snapshot())
+    .filter(([k]) => k.startsWith('receipts/req_shared/'));
+  delete receipt.responseId;
+  receipt.submittedAt = submittedAt;
+  proxy.root.put(['receipts', 'req_shared'], path.split('/').pop(), receipt);
+  proxy.root.put(['receipts', 'req_shared'], 'other.json', {
+    schemaVersion: 4, requestId: 'req_shared', username: 'other', submittedAt,
+  });
+  const out = identify(proxy, { responseId });
+  if (out.ok) throw new Error(`it named ${out.username} out of two candidates`);
+  if (!/certainty/.test(out.error)) throw new Error(`unexpected refusal: ${out.error}`);
+});
+
+check('a deleted account cannot be identified back out of its own records', () => {
+  // Deletion is irreversible on purpose. The scrub drops both the link and the
+  // timestamp, so there is nothing left to follow.
+  const { proxy, responseId } = answered();
+  proxy.post({ action: 'accountDelete', idToken: as('admin'), id: 'usr_cadet' });
+  const out = identify(proxy, { responseId });
+  if (out.ok) throw new Error(`a deleted account was identified as ${out.username}`);
+  if (!/cannot be established/.test(out.error)) throw new Error(`unexpected refusal: ${out.error}`);
+});
+
+check('a named response answers without recording a disclosure', () => {
+  // Nothing was revealed that the response did not already carry, so a row
+  // would be noise in the one log that has to stay scannable.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_named.json', {
+    id: 'req_named', formId: 'form_1', title: 'named feedback', status: 'open',
+    asClass: 'AS200', anonymous: false, space: 'shared', assignedUsernames: [],
+  });
+  const sent = proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_named', answers: { q1: 4 },
+  });
+  const out = proxy.post({
+    action: 'identifyRespondent', idToken: as('admin'), requestId: 'req_named',
+    responseId: sent.responseId, reason: 'Requested in writing by OSI for case 2026-114.',
+  });
+  if (!out.ok) throw new Error(out.error);
+  if (out.method !== 'named') throw new Error(`method was ${out.method}`);
+  if (auditEntries(proxy).some((e) => e.action === 'response.identified')) {
+    throw new Error('answering from the record itself was filed as a disclosure');
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * the three numbers scope item 5 moved into Script Properties
+ * ------------------------------------------------------------------ */
+
+check('a detachment can raise the notification cap without a paste', () => {
+  // The silent one: `recipientsFor` stops at the cap and tells nobody, so a
+  // detachment larger than it mails some of its cadets and reports success.
+  const many = [];
+  for (let i = 0; i < 8; i++) {
+    many.push(account(`extra${i}`, `extra${i}@x.edu`, ['student']));
+  }
+  const measure = (properties) => {
+    const proxy = detachment(many, properties);
+    proxy.sandbox.config();
+    return proxy.sandbox.recipientsFor(proxy.root, {
+      id: 'req_shared', asClass: 'AS200', assignedUsernames: [],
+    }).length;
+  };
+  const capped = measure({ NOTIFY_LIMIT: '3' });
+  if (capped !== 3) throw new Error(`the cap was ${capped}, not the 3 the property asked for`);
+  const open = measure({ NOTIFY_LIMIT: '500' });
+  if (open <= capped) throw new Error('raising the property did not raise the cap');
+});
+
+check('a property typed wrong falls back rather than breaking the detachment', () => {
+  // Out of range is treated as unset: typing 0 into NOTIFY_LIMIT must not
+  // produce a proxy that notifies nobody and says nothing.
+  const proxy = detachment();
+  const bounded = proxy.sandbox.boundedNumber;
+  for (const raw of ['0', '-1', 'lots', '', null, '99999']) {
+    if (bounded(raw, 60, 1, 500) !== 60) throw new Error(`"${raw}" was taken as a cap`);
+  }
+  if (bounded('120', 60, 1, 500) !== 120) throw new Error('a valid value was ignored');
+});
+
+check('the commander ceiling is a property, because it describes somebody else', () => {
+  const proxy = detachment([], { MAX_COMMANDERS: '3' });
+  const third = proxy.post({
+    action: 'accountUpdate', idToken: as('admin'), id: 'usr_cadre',
+    patch: { roles: ['cadre', 'commander'] },
+  });
+  if (!third.ok) throw new Error(`a third commander was refused at a cap of 3: ${third.error}`);
+  const tight = detachment([], { MAX_COMMANDERS: '1' });
+  const second = tight.post({
+    action: 'accountUpdate', idToken: as('admin'), id: 'usr_cadre',
+    patch: { roles: ['cadre', 'commander'] },
+  });
+  if (second.ok) throw new Error('a second commander passed a cap of 1');
+});
+
+check('the lock wait is a property, and is read rather than hardcoded', () => {
+  const proxy = detachment([], { LOCK_SECONDS: '45' });
+  if (proxy.sandbox.lockWaitMs() !== 45000) {
+    throw new Error(`the lock waits ${proxy.sandbox.lockWaitMs()}ms, not the 45s asked for`);
+  }
+  const plain = detachment();
+  if (plain.sandbox.lockWaitMs() !== 20000) throw new Error('the default is no longer 20 seconds');
+});
+
 console.log(failures ? `\n${failures} behaviour check(s) failed.` : '\nAll proxy behaviour checks passed.');
 process.exit(failures ? 1 : 0);

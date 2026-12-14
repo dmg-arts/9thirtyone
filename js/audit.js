@@ -70,6 +70,11 @@ export const AUDIT_LABELS = {
   // retention window. Severe, and it is the one row that describes the
   // absence of other rows — so it has to read as plainly as possible.
   'audit.pruned': 'Audit history pruned',
+  // A commander or administrator asked the proxy who wrote one anonymous
+  // response, and had to say why. The row records that it happened and
+  // never the answer — see identifyRespondent in Code.gs for why naming the
+  // respondent here would be a wider disclosure than the act it records.
+  'response.identified': 'Anonymous author identified',
   'database.exported_anonymised': 'Anonymised export',
   'database.imported': 'Backup imported',
   'database.wiped': 'All records deleted',

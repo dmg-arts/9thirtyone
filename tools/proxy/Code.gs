@@ -81,12 +81,21 @@ var PROXY_VERSION = '1.5.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = 'd0a1470f';
+var BUILD = '365210a9';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
 
 /** Two, so a change of command overlaps rather than cutting over. */
+/**
+ * The default commander ceiling. `MAX_COMMANDERS` overrides it.
+ *
+ * A property because this is a statement about somebody else's command
+ * structure, not a safety bound. Two is right for a handover overlap at a
+ * detachment shaped like Det 752; a detachment with an acting commander
+ * alongside an outgoing and an incoming one is not doing anything wrong, and
+ * the app refusing to describe their org chart is the app being wrong.
+ */
 var MAX_COMMANDERS = 2;
 
 /**
@@ -254,7 +263,20 @@ var ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 /** Identical for every request, so the arrival of the mail discloses nothing. */
 var NOTIFY_SUBJECT = 'A feedback request is waiting';
 
-/** A loop bound, not a policy. The daily recipient quota is the real ceiling. */
+/**
+ * The default recipient cap. `NOTIFY_LIMIT` overrides it.
+ *
+ * **A property because this one fails silently.** `recipientsFor` stops adding
+ * recipients at this number and tells nobody: a detachment of ninety addressed
+ * cadets would notify the first sixty in roster order and report success, and
+ * the thirty who were not mailed are indistinguishable from thirty who ignored
+ * the mail. Det 752 is well under it, but the scale target in the plan is 500 —
+ * and discovering this after the freeze would mean a detachment whose only
+ * remedy is a paste.
+ *
+ * Still a loop bound rather than a policy: Gmail's own daily recipient quota is
+ * the real ceiling, and raising this does not raise that.
+ */
 var MAX_NOTIFY_RECIPIENTS = 60;
 
 /**
@@ -305,6 +327,12 @@ var ACTIONS = {
   // is deliberate. The capability has to exist before the proxy freezes; the
   // decision to run it does not.
   auditPrune:     ['admin'],
+  // Breaking anonymity deliberately. Commander as well as admin because
+  // `SPACE_ACCESS` gives an administrator only the shared space, so an
+  // admin-only action could not identify the author of a response to a
+  // *commander's* request — the space where the need is most likely to be real.
+  // `mayReach` still applies, so an administrator is confined to shared.
+  identifyRespondent: ['commander', 'admin'],
   recordAudit:    ['instructor', 'cadre', 'commander', 'admin']
 };
 
@@ -372,6 +400,13 @@ function config() {
     // argued with later — by a detachment, by AFROTC, or by a records
     // schedule. The mechanism belongs in the paste; the number does not.
     auditRetentionMonths: retentionMonths(props.getProperty('AUDIT_RETENTION_MONTHS')),
+    // The three numbers from scope item 5's audit of what is hardcoded. Each is
+    // here because a detachment could need it different and a paste is the only
+    // other way to get there; the note on each constant below says what would
+    // go wrong without it.
+    notifyLimit: boundedNumber(props.getProperty('NOTIFY_LIMIT'), 60, 1, 500),
+    maxCommanders: boundedNumber(props.getProperty('MAX_COMMANDERS'), 2, 1, 6),
+    lockSeconds: boundedNumber(props.getProperty('LOCK_SECONDS'), 20, 5, 60),
   };
 }
 
@@ -538,6 +573,7 @@ function doPost(e) {
     });
     if (body.action === 'recordAudit') return appendClientAudit(root, body.entry, account);
     if (body.action === 'auditPrune') return pruneAudit(root, account, body.preview === true);
+    if (body.action === 'identifyRespondent') return identifyRespondent(root, account, body);
 
     // --- 5. the one student write ---------------------------------------
     // Explicit rather than a fall-through: an action added to ACTIONS and not
@@ -583,7 +619,7 @@ function doPost(e) {
     // receipt check before either writes one.
     var lock = LockService.getScriptLock();
     try {
-      lock.waitLock(20000);
+      lock.waitLock(lockWaitMs());
     } catch (err) {
       return fail('The server is busy. Try again in a moment.');
     }
@@ -598,11 +634,24 @@ function doPost(e) {
       var record = buildResponse(body, request, account);
       record.space = located.space;
       writeJson(root, spacePath(located.space, 'responses', requestId), record.id + '.json', record);
+      // **No `submittedAt` here, deliberately — see `publicReceipts`.** It used
+      // to carry `record.submittedAt`, the *identical* millisecond string the
+      // response carries, and `readResponses` hands both sets to any account
+      // that may reach the space. That is not timing correlation, it is an
+      // equality join on a unique key: one line of JavaScript in a browser
+      // console paired every anonymous response in a request with its author,
+      // from a screen staff are authorised to open, leaving no trace.
+      //
+      // `responseId` replaces it. The link is still exact and still kept — the
+      // capability is wanted — but it is now recorded once, server-side, and
+      // reachable only through `identifyRespondent`, which demands a reason and
+      // writes a severe audit row. Nothing in the app ever read a receipt's
+      // timestamp; every `.submittedAt` the client touches is a response's.
       writeJson(root, spacePath(located.space, 'receipts', requestId), account.username + '.json', {
         schemaVersion: record.schemaVersion,
         requestId: requestId,
         username: account.username,
-        submittedAt: record.submittedAt,
+        responseId: record.id,
         viaProxy: true
       });
 
@@ -1228,7 +1277,8 @@ function recipientsFor(root, request) {
   var users = readRoster(root);
   var out = [];
   var seen = {};
-  for (var i = 0; i < users.length && out.length < MAX_NOTIFY_RECIPIENTS; i++) {
+  var limit = config().notifyLimit || MAX_NOTIFY_RECIPIENTS;
+  for (var i = 0; i < users.length && out.length < limit; i++) {
     var user = users[i];
     if (user.active === false) continue;
     if (!hasAnyRole(user, ['student'])) continue;
@@ -1628,7 +1678,7 @@ function withRoster(mutate, actor, describe) {
   var cfg = config();
   var lock = LockService.getScriptLock();
   try {
-    lock.waitLock(20000);
+    lock.waitLock(lockWaitMs());
   } catch (err) {
     return fail('The roster is busy. Try again in a moment.');
   }
@@ -2030,12 +2080,13 @@ function patchAccount(users, id, patch) {
  * because the roster is the only place the count can be known for certain.
  */
 function enforceCommanderCap(users) {
+  var cap = config().maxCommanders || MAX_COMMANDERS;
   var commanders = users.filter(function (user) {
     return user.active !== false && (user.roles || []).indexOf('commander') !== -1;
   });
-  if (commanders.length > MAX_COMMANDERS) {
+  if (commanders.length > cap) {
     return {
-      error: 'Only ' + MAX_COMMANDERS + ' commanders are allowed at once. Remove the '
+      error: 'Only ' + cap + ' commanders are allowed at once. Remove the '
         + 'designation from someone before granting it, so a handover overlaps rather '
         + 'than a third person appearing.'
     };
@@ -2094,6 +2145,9 @@ function dropAccount(users, id) {
 function removeAccount(root, actor, id) {
   var lock = LockService.getScriptLock();
   try {
+    // Deliberately longer than `lockWaitMs()` and deliberately not configurable:
+    // this one walks every space scrubbing records, so a caller who gives up
+    // early leaves a deletion half-done. Waiting is the cheaper failure.
     lock.waitLock(30000);
   } catch (err) {
     return fail('The roster is busy. Try again in a moment.');
@@ -2204,12 +2258,18 @@ function anonymiseEverywhere(root, username) {
           }
           // A new file under a name that identifies nobody; the old one goes.
           var replacement = 'removed-' + Utilities.getUuid().replace(/-/g, '').slice(0, 12) + '.json';
+          // **Neither `submittedAt` nor `responseId` is carried forward**, and
+          // that is the same decision as the one `publicReceipts` enforces:
+          // between them they are an exact link back to one response, and this
+          // record exists to prove a submission happened while identifying
+          // nobody. `anonymisedAt` is the time of the *deletion*, which points
+          // at no submission. Deletion is irreversible on purpose, so the link
+          // goes with it — `identifyRespondent` says so when asked.
           rFolder.createFile(Utilities.newBlob(JSON.stringify({
             schemaVersion: parsed.schemaVersion || 4,
             requestId: parsed.requestId || null,
             username: null,
             removed: true,
-            submittedAt: parsed.submittedAt || null,
             anonymisedAt: at
           }, null, 2), 'application/json', replacement));
           receipt.setTrashed(true);
@@ -2323,7 +2383,8 @@ var SERVER_AUDIT_ACTIONS = {
   'account.first_signin': true,
   'account.identity.changed': true,
   'roster.rollover': true,
-  'audit.pruned': true
+  'audit.pruned': true,
+  'response.identified': true
 };
 
 /** The shape of an action name: lowercase dotted segments, two to four deep. */
@@ -2448,6 +2509,35 @@ var MAX_PRUNED_MONTHS = 36;
 
 /** A month folder, exactly as `appendAudit` names them. */
 var AUDIT_MONTH_SHAPE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/**
+ * A Script Property as a number, with a default and hard bounds.
+ *
+ * Bounded rather than trusted, because a property is typed by hand into a
+ * console by somebody who may be reading a different version of the setup
+ * guide. Out of range is treated as not set: a detachment that types `0` into
+ * `NOTIFY_LIMIT` gets the default, not a proxy that notifies nobody and says
+ * nothing.
+ */
+/**
+ * How long to wait for the script lock, in milliseconds. `LOCK_SECONDS` sets it.
+ *
+ * A property because the failure it governs is the one a detachment actually
+ * meets: `submit` holds this lock for its whole write, so on a drill night the
+ * cadet at the back of the queue is the one who sees "The server is busy".
+ * Whether twenty seconds is enough depends on how slow that detachment's Drive
+ * is on that evening, which is not knowable from here — and the alternative to
+ * a property is telling them to paste a new proxy.
+ */
+function lockWaitMs() {
+  return config().lockSeconds * 1000;
+}
+
+function boundedNumber(raw, fallback, min, max) {
+  var value = Math.floor(Number(raw));
+  if (!isFinite(value) || value < min || value > max) return fallback;
+  return value;
+}
 
 function retentionMonths(raw) {
   var months = Math.floor(Number(raw));
@@ -2883,12 +2973,182 @@ function readResponses(root, account, requestId) {
   if (!located || !mayReach(account, located.space)) return null;
   return {
     responses: readFolderDocs(root, spacePath(located.space, 'responses', requestId)),
-    receipts: readFolderDocs(root, spacePath(located.space, 'receipts', requestId))
+    receipts: publicReceipts(readFolderDocs(root, spacePath(located.space, 'receipts', requestId)))
   };
+}
+
+/**
+ * Receipts as a caller may see them: who submitted, and nothing else.
+ *
+ * **This projection is the whole of the fix, and it covers records already
+ * written.** Dropping `submittedAt` from new receipts does nothing for the ones
+ * Det 752 and staging have already stored, which still carry the exact
+ * timestamp; stripping the field on the way out closes both at once. The new
+ * `responseId` is stripped here for the same reason — it is a deliberate link
+ * for `identifyRespondent` to follow, not a field to hand to every instructor.
+ *
+ * The client needs `username` and nothing more: `js/views/analysis.js` builds
+ * Completion from `receipts.map((r) => r.username)`, `hasReceipt` matches on
+ * the filename, and no server path reads a receipt body at all. `requestId` is
+ * kept only because the caller passed it in and its absence would be a shape
+ * change for no gain.
+ */
+function publicReceipts(rows) {
+  var out = [];
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    if (!row || typeof row !== 'object') continue;
+    // **Every row survives, including one with no username.** `removeAccount`
+    // replaces a deleted person's receipt with `username: null` precisely so
+    // the completion counts still add up — dropping those here would quietly
+    // reduce "responses received" on any request a departed cadet answered.
+    out.push({ username: row.username || null, requestId: row.requestId || null });
+  }
+  return out;
 }
 
 function mayReach(account, space) {
   return spacesFor(account).indexOf(space) !== -1;
+}
+
+/* ------------------------------------------------------------------ *
+ * identifying the author of an anonymous response
+ *
+ * **This capability is intentional and is kept on purpose.** It exists so that
+ * a respondent can be identified when identification is legally required, in
+ * support of a legitimate law-enforcement investigation. It is not a bug and it
+ * is not to be removed. What changed on 14 Dec 2026 is only *how* it is
+ * reached.
+ *
+ * **Before: ambient, exact, and invisible.** A receipt carried the identical
+ * millisecond timestamp as the response it belonged to, and `readResponses`
+ * returns responses and receipts together to any account with reach to the
+ * space — instructor and up. Pairing every anonymous response in a request with
+ * its author was an equality join on a unique key, available from a screen
+ * staff are authorised to open, requiring no Drive access, no privileged role
+ * and no tooling beyond a browser's own inspector, and leaving no record that
+ * anybody had done it.
+ *
+ * **After: deliberate, narrow, and attributable.** The link is stored once as
+ * `responseId` on the receipt, stripped on the way out by `publicReceipts`, and
+ * followed only here — by a commander or an administrator, with a written
+ * reason, against one named response at a time, and with a severe audit row
+ * written before the answer is returned.
+ *
+ * **The audit row does not name the respondent.** It records that an
+ * identification happened, who did it, which response, and why. Naming the
+ * person in the log would put the answer permanently in front of everybody who
+ * can read the log — which is every commander and administrator, for as long as
+ * retention keeps it — and that is a wider disclosure than the act being
+ * recorded. The answer goes to the caller and nowhere else.
+ * ------------------------------------------------------------------ */
+
+/**
+ * Long enough that "because" is not a reason.
+ *
+ * Not a validation rule so much as a speed bump: the field exists to make
+ * somebody state a purpose they are willing to have read back to them. A
+ * length check cannot test sincerity, and does not pretend to.
+ */
+var MIN_IDENTIFY_REASON = 12;
+
+function identifyRespondent(root, account, body) {
+  var responseId = String(body.responseId || '');
+  var requestId = String(body.requestId || '');
+  if (!ID_PATTERN.test(responseId)) return fail('That response id is not valid.');
+  if (!ID_PATTERN.test(requestId)) return fail('That feedback request id is not valid.');
+
+  var reason = clampText(body.reason, 500).trim();
+  if (reason.length < MIN_IDENTIFY_REASON) {
+    return fail('Identifying the author of anonymous feedback needs a written reason. '
+      + 'Say why it is being done and who asked for it — the reason is recorded.');
+  }
+
+  var located = locateRequest(root, requestId);
+  // Same wording as a missing request, and on purpose: an account without reach
+  // to a space learns nothing about what is in it, including whether the id it
+  // guessed exists.
+  if (!located || !mayReach(account, located.space)) {
+    return fail('That feedback request no longer exists.');
+  }
+
+  var responses = readFolderDocs(root, spacePath(located.space, 'responses', requestId));
+  var response = null;
+  for (var i = 0; i < responses.length; i++) {
+    if (responses[i] && responses[i].id === responseId) response = responses[i];
+  }
+  if (!response) return fail('That response is not part of that feedback request.');
+
+  // A named response carries its author already, so answering costs no
+  // disclosure and leaves no row. Recording an identification that revealed
+  // nothing would put noise in the one log that must stay scannable.
+  if (response.anonymous === false && response.respondent) {
+    return json({
+      ok: true, method: 'named',
+      username: response.respondent.username || null,
+      name: response.respondent.name || null
+    });
+  }
+
+  var receipts = readFolderDocs(root, spacePath(located.space, 'receipts', requestId));
+  var method = 'link';
+  var matches = [];
+  for (var r = 0; r < receipts.length; r++) {
+    if (receipts[r] && receipts[r].responseId === responseId) matches.push(receipts[r]);
+  }
+
+  if (!matches.length) {
+    // Receipts written before 1.5.0 carry no link — only the identical
+    // timestamp, which is the correlation this action replaces. Historical
+    // records are precisely why the fallback has to exist: Det 752's entire
+    // existing history is in that shape, and a capability that only works for
+    // feedback submitted after today would not serve the purpose it is kept
+    // for.
+    method = 'timestamp';
+    for (var t = 0; t < receipts.length; t++) {
+      if (receipts[t] && receipts[t].submittedAt
+          && receipts[t].submittedAt === response.submittedAt) {
+        matches.push(receipts[t]);
+      }
+    }
+  }
+
+  if (!matches.length) {
+    return fail('There is no submission receipt for that response, so its author cannot be '
+      + 'established. A response submitted before receipts were kept, or one whose receipt '
+      + 'was removed with the account, cannot be traced from here.');
+  }
+  if (matches.length > 1) {
+    // Two submissions inside the same millisecond. Vanishingly unlikely and
+    // deliberately refused rather than guessed: naming one of two people is
+    // worse than naming neither.
+    return fail('More than one submission matches that response, so the author cannot be '
+      + 'established with certainty.');
+  }
+
+  var username = String(matches[0].username || '');
+  var name = null;
+  var users = readRoster(root);
+  for (var u = 0; u < users.length; u++) {
+    if (String(users[u].username || '') === username) name = users[u].name || null;
+  }
+
+  // **Written before the answer is returned, and not wrapped.** If the log
+  // cannot be written the disclosure does not happen — the opposite order from
+  // `pruneAudit`, where the deletion has already occurred by the time the row
+  // is written and a missing row is the lesser of the two wrongs. Here nothing
+  // has happened yet, so an unrecordable identification is one that must not
+  // take place.
+  appendAudit(root, {
+    action: 'response.identified',
+    summary: 'Identified the author of one anonymous response',
+    target: responseId,
+    reason: reason,
+    detail: { requestId: requestId, space: located.space, method: method },
+    severe: true
+  }, account);
+
+  return json({ ok: true, method: method, username: username, name: name });
 }
 
 /**

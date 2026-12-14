@@ -15,6 +15,7 @@
  */
 
 import { readFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fingerprint } from '../../tools/proxy/stamp.mjs';
 
@@ -824,6 +825,235 @@ check('pruning the audit log is admin-only', () => {
   if (!/auditPrune:\s*\['admin'\]/.test(SOURCE)) {
     throw new Error('auditPrune is no longer administrators only');
   }
+});
+
+/*
+ * F1, source-checked for the three things running it cannot show: that the
+ * ambient join is gone from both the write and the read, that the row does not
+ * carry the answer, and that nothing is disclosed before it is recorded.
+ */
+check('the submit path stores no timestamp on a receipt', () => {
+  const write = SOURCE.slice(SOURCE.indexOf("'receipts', requestId), account.username + '.json'"));
+  const body = write.slice(0, write.indexOf('});'));
+  if (!/responseId: record\.id/.test(body)) {
+    throw new Error('the deliberate link is no longer stored, so identifyRespondent has nothing '
+      + 'to follow for anything submitted from now on');
+  }
+  if (/submittedAt/.test(body)) {
+    throw new Error('the receipt carries the submission timestamp again — that is the identical '
+      + 'millisecond string the response carries, and readResponses hands both to any instructor');
+  }
+});
+
+check('the response read projects receipts instead of returning them whole', () => {
+  if (!/receipts: publicReceipts\(readFolderDocs\(/.test(SOURCE)) {
+    throw new Error('readResponses returns stored receipts directly again — which re-exposes '
+      + 'every receipt already written, not only new ones');
+  }
+  const fn = SOURCE.slice(SOURCE.indexOf('function publicReceipts'));
+  const body = fn.slice(0, fn.indexOf('\n/* ---'));
+  if (!/out\.push\(\{ username:/.test(body)) {
+    throw new Error('publicReceipts is not where this check looks, so it proves nothing');
+  }
+  for (const leak of ['submittedAt', 'responseId']) {
+    if (new RegExp(`${leak}:`).test(body)) throw new Error(`the projection passes ${leak} through`);
+  }
+});
+
+check('the identification row carries the reason and never the answer', () => {
+  const fn = SOURCE.slice(SOURCE.indexOf('function identifyRespondent'));
+  const body = fn.slice(0, fn.indexOf('\n/* ---') > 0 ? fn.indexOf('\n/* ---') : undefined);
+  const entry = body.slice(body.indexOf("action: 'response.identified'"), body.indexOf('}, account);'));
+  if (!entry) throw new Error('the audit call is not where this check looks');
+  if (!/reason: reason/.test(entry)) throw new Error('the written reason is not recorded');
+  if (/username|name:/.test(entry)) {
+    throw new Error('the row names the respondent — that puts the answer in front of every '
+      + 'commander and administrator for as long as retention keeps it');
+  }
+});
+
+check('nothing is disclosed before the disclosure is recorded', () => {
+  // The opposite order from pruneAudit, and deliberately so: there the deletion
+  // has already happened, here nothing has, so an unrecordable identification
+  // is one that must not take place.
+  const fn = SOURCE.slice(SOURCE.indexOf('function identifyRespondent'));
+  const body = fn.slice(0, fn.indexOf('\nfunction '));
+  const record = body.indexOf("action: 'response.identified'");
+  const answer = body.indexOf("return json({ ok: true, method: method, username: username");
+  if (record < 0 || answer < 0) throw new Error('one of the two is no longer there');
+  if (answer < record) throw new Error('the identity is returned before the row is written');
+  if (/try \{[\s\S]{0,200}appendAudit/.test(body)) {
+    throw new Error('the audit write is wrapped, so a failed log would still disclose');
+  }
+});
+
+check('identifying an author needs a commander or an administrator, and a reason', () => {
+  if (!/identifyRespondent: \['commander', 'admin'\]/.test(SOURCE)) {
+    throw new Error('the role list for identifyRespondent changed');
+  }
+  if (!/reason\.length < MIN_IDENTIFY_REASON/.test(SOURCE)) {
+    throw new Error('the reason is no longer required');
+  }
+});
+
+check('deleting an account takes the link with it', () => {
+  const fn = SOURCE.slice(SOURCE.indexOf('function anonymiseEverywhere'));
+  const body = fn.slice(0, fn.indexOf('\n/**'));
+  const replacement = body.slice(body.indexOf('rFolder.createFile'), body.indexOf("'application/json', replacement"));
+  if (!replacement) throw new Error('the scrub is not where this check looks');
+  for (const leak of ['submittedAt', 'responseId']) {
+    if (replacement.includes(leak)) {
+      throw new Error(`a scrubbed receipt still carries ${leak}, so a deleted account can be `
+        + 'identified back out of records that exist to identify nobody');
+    }
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * the contract freeze — scope items 6 and 7
+ *
+ * The proxy is pasted by hand, once, and after production an update means
+ * asking an unknown set of detachment owners to paste code. So "locked" has to
+ * stop being an intention. This hashes the parts of the script a deployed
+ * client depends on — the action table with its roles, the space and folder
+ * layout, and the fields of every stored record — and pins the hash against the
+ * version that shipped it.
+ *
+ * **What this catches that nothing else does:** a change to any of them that
+ * arrives *without* a `PROXY_VERSION` bump. A new version with its own entry
+ * and a migration note is the deliberate act and passes; editing the shape of a
+ * version that has already been pasted somewhere does not.
+ *
+ * `BUILD` deliberately does not feed this. The build hash changes on every
+ * comment; the contract is what a client can observe.
+ * ------------------------------------------------------------------ */
+
+/** The parts of the script a deployed client is entitled to rely on. */
+function contractOf(source) {
+  const block = (start, end = '};') => source.slice(
+    source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+
+  const pairs = (text, pattern) => [...text.matchAll(pattern)]
+    .map((m) => `${m[1]}=${m[2].replace(/['\s]/g, '')}`).sort();
+
+  const fieldsOf = (marker, stop) => {
+    const fn = source.slice(source.indexOf(marker));
+    const body = fn.slice(0, fn.indexOf(stop, 1));
+    // Indents run from 2 (a top-level literal) to 8 (the receipt write, which
+    // sits inside doPost's try inside its lock), and `publicReceipts` builds
+    // its row inline — so this matches a field wherever it sits rather than at
+    // one depth. Anchored on `(` or `,` or line start so a colon inside a
+    // string or a ternary is not read as a field.
+    return [...body.matchAll(/(?:^|[{,]\s*)([a-zA-Z][a-zA-Z0-9_]*):/gm)]
+      .map((m) => m[1]).filter((name, i, all) => all.indexOf(name) === i).sort();
+  };
+
+  return {
+    // Every action, with who may call it. A role added or removed here changes
+    // who can reach a detachment's records.
+    actions: pairs(block('var ACTIONS = {'), /(\w+):\s*(\[[^\]]*\])/g),
+    // Which roles reach which spaces, and where each space keeps its records.
+    spaceAccess: pairs(block('var SPACE_ACCESS = {'), /(\w+):\s*(\[[^\]]*\])/g),
+    spaceFolders: pairs(block('var SPACE_FOLDERS = {'), /(\w+):\s*(\{[^}]*\})/g),
+    // The stored shapes. A field dropped from one of these is a field some
+    // deployed client is still reading.
+    response: fieldsOf('function buildResponse', '\n  var flags'),
+    receipt: fieldsOf("'receipts', requestId), account.username + '.json'", '});'),
+    audit: fieldsOf('var record = {\n    schemaVersion: 4', '};'),
+    publicReceipt: fieldsOf('function publicReceipts', '\n  return out;'),
+  };
+}
+
+/**
+ * Every contract this proxy has shipped, by `PROXY_VERSION`.
+ *
+ * **Adding an entry is the deliberate act.** When this check fails, the
+ * question it is asking is: has this version been pasted anywhere yet? If it
+ * has, the change needs a new version and a note saying what a client must do
+ * about it. If it has not, update the hash for the current version and say why
+ * in the note.
+ */
+const SHIPPED_CONTRACTS = {
+  '1.5.0': {
+    hash: '14d790df5b10',
+    note: 'Adds auditPrune and identifyRespondent; removes submittedAt from the stored receipt '
+      + 'and adds responseId, both of which are stripped from the wire by publicReceipts. No '
+      + 'client reads either field, so nothing deployed has to change.',
+  },
+};
+
+const liveContract = contractOf(SOURCE);
+const contractHash = createHash('sha256')
+  .update(JSON.stringify(liveContract, Object.keys(liveContract).sort()))
+  .digest('hex').slice(0, 12);
+
+check('the contract is extracted, so the freeze below is not vacuous', () => {
+  // Every one of these has gone empty at least once while this was written, and
+  // an empty contract hashes to a stable value that never changes again.
+  const sizes = Object.entries(liveContract).map(([k, v]) => `${k}:${v.length}`);
+  for (const [key, value] of Object.entries(liveContract)) {
+    if (!value.length) {
+      throw new Error(`${key} came back empty, so the hash is of nothing — ${sizes.join(' ')}`);
+    }
+  }
+  if (!liveContract.actions.some((a) => a.startsWith('submit='))) {
+    throw new Error(`the action table did not parse: ${liveContract.actions.slice(0, 3)}`);
+  }
+  if (!liveContract.receipt.includes('responseId')) {
+    throw new Error(`the receipt shape did not parse: ${liveContract.receipt}`);
+  }
+});
+
+check('the wire contract matches the version that shipped it', () => {
+  const version = (SOURCE.match(/var PROXY_VERSION = '([^']+)'/) || [])[1];
+  if (!version) throw new Error('PROXY_VERSION is no longer readable');
+  const shipped = SHIPPED_CONTRACTS[version];
+  if (!shipped) {
+    throw new Error(`PROXY_VERSION is ${version} and SHIPPED_CONTRACTS has no entry for it. `
+      + `Add one: { hash: '${contractHash}', note: '<what a deployed client must do>' }`);
+  }
+  if (!shipped.note || shipped.note.length < 20) {
+    throw new Error(`${version} has no migration note. Say what a client already deployed `
+      + 'against an earlier version has to do about this contract.');
+  }
+  if (shipped.hash === null) {
+    throw new Error(`${version} has no recorded hash yet. The live contract hashes to `
+      + `'${contractHash}' — put that in SHIPPED_CONTRACTS once it is the shape you mean to ship.`);
+  }
+  if (shipped.hash !== contractHash) {
+    throw new Error(`the wire contract changed without a version bump: ${version} shipped `
+      + `'${shipped.hash}' and this file is '${contractHash}'. If ${version} has been pasted `
+      + 'anywhere, this needs a new PROXY_VERSION and a migration note; if it has not, update '
+      + `the hash and extend the note.\n         live contract: ${JSON.stringify(liveContract)}`);
+  }
+});
+
+check('the folder layout is frozen, and matches the client that reads it', () => {
+  // Scope item 6: a change to the layout is a proxy change by definition, and a
+  // client whose DB_LAYOUT disagrees reads empty folders rather than failing.
+  const layout = readFileSync(new URL('../../js/config.js', import.meta.url), 'utf8');
+  const declared = [...layout.slice(
+    layout.indexOf('export const DB_LAYOUT = {'),
+    layout.indexOf('};', layout.indexOf('export const DB_LAYOUT = {')),
+  ).matchAll(/^\s{4}(\w+): '([^']+)',/gm)].map((m) => m[2]);
+  if (declared.length < 8) throw new Error(`DB_LAYOUT did not parse: ${declared}`);
+
+  // Every folder the proxy actually addresses has to be one the client names.
+  const used = new Set();
+  for (const m of SOURCE.matchAll(/spacePath\('(\w+)', '(\w+)'/g)) used.add(m[2]);
+  for (const m of SOURCE.matchAll(/\[\s*'(config|users|forms|requests|responses|receipts|audit|roster|reports|archive|activity)'/g)) {
+    used.add(m[1]);
+  }
+  const stray = [...used].filter((name) => !declared.includes(name) && name !== 'activity');
+  if (stray.length) {
+    throw new Error(`the proxy addresses ${stray.join(', ')}, which DB_LAYOUT does not name — `
+      + 'the client would read an empty folder rather than fail');
+  }
+  // `activity/` is the one folder the proxy owns outright: the client has no
+  // Drive access in proxy mode and reaches it only through the roster action,
+  // so it is deliberately absent from DB_LAYOUT. Pinned so that stays a
+  // decision rather than drift.
+  if (!used.has('activity')) throw new Error('the activity store is no longer addressed');
 });
 
 console.log(failures ? `\n${failures} proxy check(s) failed.` : '\nAll proxy checks passed.');

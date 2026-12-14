@@ -861,6 +861,7 @@ const SERVER_RECORDED_AUDIT = new Set([
   'account.identity.changed',
   'roster.rollover',
   'audit.pruned',
+  'response.identified',
 ]);
 
 export async function writeAudit(entry) {

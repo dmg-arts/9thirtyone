@@ -101,5 +101,48 @@ check('hasRole and activeRoles still resolve through effectiveRoles', () => {
   }
 });
 
+/*
+ * A second gate that was telling people to use a door that is not there.
+ *
+ * Found 14 Dec 2026 from a staging diagnostics file. Settings told the user to
+ * "Export a backup from Cadre → Database" before migrating or re-running setup
+ * — and `canDoMaintenance()` is `!usingProxy()`, so in proxy mode the whole
+ * Database maintenance section, export included, is never rendered. Every
+ * install runs proxy mode. So the instruction named a surface nobody has, at
+ * the exact moment somebody was about to move or clear their records.
+ *
+ * It read as a role problem to the owner — visible in admin mode, absent
+ * otherwise — which is the reason this check exists rather than a comment: the
+ * gate is the *mode*, and an admin has no more access to it than anybody else.
+ */
+check('settings never tells a proxy-mode install to export a backup', () => {
+  const source = readFileSync(new URL('../../js/views/settings.js', import.meta.url), 'utf8');
+  const mentions = [...source.matchAll(/Export a backup/g)].map((m) => m.index);
+  if (!mentions.length) {
+    throw new Error('no backup instruction found at all, so this check is pinning nothing — '
+      + 'if the copy was removed deliberately, remove this check with it');
+  }
+  for (const at of mentions) {
+    const before = source.slice(Math.max(0, at - 500), at);
+    if (!before.includes('canDoMaintenance()')) {
+      throw new Error(`"Export a backup" at ${at} is not behind canDoMaintenance(), so a `
+        + 'proxy-mode install is being told to use an export it does not have');
+    }
+  }
+});
+
+check('the maintenance gate is about the mode, not the role', () => {
+  // Nothing should start deciding this on hasAdmin: an administrator in proxy
+  // mode has no folder access either, and gating it by role would hand the
+  // full unredacted export to a role rather than to the folder's owner.
+  const source = readFileSync(new URL('../../js/data-source.js', import.meta.url), 'utf8');
+  const fn = source.slice(source.indexOf('export function canDoMaintenance'));
+  const body = fn.slice(0, fn.indexOf('}') + 1);
+  if (!/return !usingProxy\(\);/.test(body)) {
+    throw new Error(`canDoMaintenance is no longer a mode test: ${body}`);
+  }
+  if (/hasAdmin|ROLES\./.test(body)) throw new Error('it now depends on a role');
+});
+
 console.log(failures ? `\n${failures} role gate check(s) failed.` : '\nAll role gate checks passed.');
 process.exit(failures ? 1 : 0);

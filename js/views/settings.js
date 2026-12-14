@@ -13,7 +13,7 @@ import { settings, connection, applySettings, markSetupComplete, disconnectDevic
 import { hasAdmin, signOut, currentUser } from '../auth.js';
 import { db, adapters, parseFolderId, backendLabel } from '../storage/index.js';
 import { checkProxy } from '../storage/proxy.js';
-import { connectionStatus } from '../data-source.js';
+import { connectionStatus, canDoMaintenance } from '../data-source.js';
 import { buildDiagnostics, diagnosticsFilename } from '../diagnostics.js';
 import { joinLinkCard } from './join-card.js';
 import { navigate } from '../router.js';
@@ -341,8 +341,13 @@ async function storageSection(conn) {
 
   if (conn.backend === BACKENDS.local) {
     mount(card, notice('warn', 'Data lives only in this browser',
-      el('p', {}, 'Clearing site data will erase it. Export a backup from Cadre → Database, '
-        + 'then re-run setup pointing at Google Drive when the detachment account is ready.')));
+      el('p', {}, 'Clearing site data will erase it. ',
+        canDoMaintenance()
+          ? 'Export a backup from Cadre → Database, then re-run setup pointing at Google Drive '
+            + 'when the detachment account is ready.'
+          : 'This install reaches its records through the proxy, so there is no export on this '
+            + 'device — ask whoever owns the detachment folder to take a copy before you clear '
+            + 'anything.')));
   }
 
   mount(card, 
@@ -352,8 +357,13 @@ async function storageSection(conn) {
         type: 'button', class: 'btn',
         onclick: async () => {
           const confirmed = await confirmDialog('Re-run setup?',
-            'You will choose the storage backend and location again. Export a backup first if you are switching backends — '
-            + 'records do not move automatically.',
+            'You will choose the storage backend and location again, and records do not move '
+            + 'automatically. '
+            + (canDoMaintenance()
+              ? 'Export a backup from Cadre → Database first if you are switching backends.'
+              : 'This install reaches its records through the proxy, so there is no export on '
+                + 'this device: the records stay in the detachment folder, and only whoever owns '
+                + 'that folder can copy them.'),
             { confirmLabel: 'Re-run setup' });
           if (!confirmed) return;
           resetSetupDraft();
@@ -443,8 +453,13 @@ async function editDriveTarget(conn) {
           + 'after clearing site data, say. It cannot adopt a folder made by hand, and it '
           + 'cannot open another detachment\'s folder.')),
       notice('warn', 'Records do not move',
-        el('p', {}, 'Pointing at a different folder shows whatever is already in that folder. '
-          + 'Export a backup first if you mean to migrate.'))),
+        el('p', {}, 'Pointing at a different folder shows whatever is already in that folder; '
+          + 'nothing is copied. ',
+          canDoMaintenance()
+            ? 'Export a backup from Cadre → Database first if you mean to migrate.'
+            : 'This install reaches its records through the proxy, so there is no export on this '
+              + 'device — moving a detachment\'s records is done in Drive, by whoever owns the '
+              + 'folder.'))),
     actions: [{ label: 'Cancel', value: null }, { label: 'Save and connect', value: 'save', variant: 'primary' }],
   });
   if (result !== 'save') return;

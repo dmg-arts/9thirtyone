@@ -156,7 +156,28 @@ async function drawCreator(root, params, panel) {
 
   /* ---------------- render ---------------- */
 
-  function draw() {
+  /**
+   * Repaints the whole view.
+   *
+   * `focusQuestionId` names a question that was just added, which is the one
+   * case where staying put is not what the writer wants — they want the cursor
+   * in the box they just asked for.
+   *
+   * Reported from the beta as "the page jumps back to the top each time I add a
+   * question". Measured, the viewport barely moves (1511px to 1479px in the
+   * suite): the two Add buttons live in the card *header*, so clicking one
+   * leaves the writer up at the header while the new row is appended below
+   * every question already there. Being stranded a long way above the thing you
+   * just asked for reads as being thrown back to the top, and on a form with
+   * several questions it very nearly is.
+   */
+  function draw(focusQuestionId = null) {
+    // Insurance for the redraws that are not an add — move, remove, change the
+    // audience. Rebuilding empties `root` first, and an engine that reflows in
+    // between has nothing to hold an offset against. Chromium measurably does
+    // not, so this is unproven rather than load-bearing; it costs one property
+    // read either way.
+    const scrollY = window.scrollY;
     remount(root);
 
     mount(root, 
@@ -179,6 +200,19 @@ async function drawCreator(root, params, panel) {
       questionsCard(),
       actionsRow(),
     );
+
+    const added = focusQuestionId
+      && root.querySelector(`[data-question-input="${focusQuestionId}"]`);
+    if (added) {
+      // The actual fix, and the reported ask: land in the new box. Focus rather
+      // than only scroll, because the sole reason to add a question is to type
+      // it. `preventScroll` leaves the position to scrollIntoView, so the row is
+      // centred instead of jammed against whichever edge the browser picks.
+      added.focus({ preventScroll: true });
+      added.scrollIntoView({ block: 'center' });
+      return;
+    }
+    window.scrollTo({ top: scrollY });
   }
 
   /**
@@ -203,17 +237,36 @@ async function drawCreator(root, params, panel) {
         if (!e.target.value) return;
         const source = reusable.find((f) => f.id === e.target.value);
         if (!source) return;
-        if (draft.questions.some((q) => q.label.trim())
-            && !(await confirmDialog('Replace the questions you have written?',
-              `The questions below will be replaced with the ${source.isTemplate ? 'template' : 'form'} "${source.name}".`,
+        const kind = source.isTemplate ? 'template' : 'form';
+
+        // The instructions belong to the standard wording, not to one event:
+        // "answer about the instructor, not the course" has to arrive with the
+        // questions it qualifies, or every reuse quietly drops the sentence
+        // that told cadets how to read them. Forms hold them as `description`.
+        const carried = String(source.description || '').trim();
+        const mine = draft.instructions.trim();
+
+        // Name what will actually be lost. The old wording always said "the
+        // questions", which became a half-truth the moment instructions
+        // travelled too.
+        const replacing = [];
+        if (draft.questions.some((q) => q.label.trim())) replacing.push('the questions below');
+        if (carried && mine && mine !== carried) replacing.push('the instructions you have written');
+        if (replacing.length
+            && !(await confirmDialog('Replace what you have written?',
+              `This will replace ${replacing.join(' and ')} with the ${kind} "${source.name}".`,
               { confirmLabel: 'Replace' }))) {
           e.target.value = '';
           return;
         }
+
         // Fresh ids: copying a question, not linking to the original.
         draft.questions = flattenQuestions(source).map((q) => ({ ...q, id: makeId('q') }));
+        if (carried) draft.instructions = carried;
         if (!draft.eventName.trim() && !source.isTemplate) draft.eventName = source.name;
-        toast(`Loaded ${pluralize(draft.questions.length, 'question')} from "${source.name}".`, 'ok');
+        toast(carried
+          ? `Loaded ${pluralize(draft.questions.length, 'question')} and the instructions from "${source.name}".`
+          : `Loaded ${pluralize(draft.questions.length, 'question')} from "${source.name}".`, 'ok');
         draw();
       },
     });
@@ -416,17 +469,24 @@ async function drawCreator(root, params, panel) {
   }
 
   function questionsCard() {
+    /** Adds a question and redraws with the cursor already inside it. */
+    const add = (type) => {
+      const question = newQuestion(type);
+      draft.questions.push(question);
+      draw(question.id);
+    };
+
     const card = el('section', { class: 'card stack' },
       el('div', { class: 'row row--between row--wrap' },
         el('h2', { class: 'section-title', style: { margin: '0' } }, 'Questions'),
         el('div', { class: 'row row--wrap' },
           el('button', {
             type: 'button', class: 'btn btn--sm',
-            onclick: () => { draft.questions.push(newQuestion('scale')); draw(); },
+            onclick: () => add('scale'),
           }, icon('plus'), 'Rating question'),
           el('button', {
             type: 'button', class: 'btn btn--sm',
-            onclick: () => { draft.questions.push(newQuestion('text')); draw(); },
+            onclick: () => add('text'),
           }, icon('plus'), 'Written answer'))));
 
     if (!draft.questions.length) {
@@ -484,6 +544,7 @@ async function drawCreator(root, params, panel) {
 
       field('Question', el('input', {
         class: 'input', type: 'text', value: question.label,
+        dataset: { questionInput: question.id },
         placeholder: question.type === 'scale'
           ? 'e.g. The instruction was clear and well paced'
           : 'e.g. What should change about this event next time?',
@@ -649,7 +710,7 @@ async function drawCreator(root, params, panel) {
   }
 
 
-  /** Stores just the questions, for reuse next term. */
+  /** Stores the questions and the instructions, for reuse next term. */
   async function saveAsTemplate() {
     if (draft.questions.length < FORM_RULES.minQuestions) {
       return toast(`A template needs at least ${FORM_RULES.minQuestions} questions.`, 'warn', 5000);
@@ -663,12 +724,21 @@ async function drawCreator(root, params, panel) {
     });
     const go = await modal({
       title: 'Save as a reusable template',
-      body: el('div', {},
+      body: el('div', { class: 'stack' },
         field('Template name', nameInput, {
           required: true,
           hint: 'Name it for the kind of event, not this one — it will be offered every time '
             + 'someone creates feedback.',
-        })),
+        }),
+        // Whether the instructions travel with a template is the first thing
+        // anyone wonders, and the box they were typed in is on the page behind
+        // this modal. Answer it here rather than leaving them to find out next
+        // term.
+        draft.instructions.trim()
+          ? notice('info', 'The instructions come too',
+            el('p', {}, 'Your instructions are saved with the questions, and will be filled in '
+              + 'for whoever starts from this template.'))
+          : null),
       actions: [{ label: 'Cancel', value: null }, { label: 'Save template', value: 'go', variant: 'primary' }],
     });
     if (go !== 'go' || !nameInput.value.trim()) return undefined;

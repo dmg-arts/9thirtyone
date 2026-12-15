@@ -21,6 +21,11 @@ export function el(tag, attrs = {}, ...children) {
     else if (key === 'html') node.innerHTML = value;
     else if (key === 'dataset') Object.assign(node.dataset, value);
     else if (key === 'style' && typeof value === 'object') Object.assign(node.style, value);
+    // A <textarea> has no value attribute — its text is its content — so
+    // setAttribute('value', ...) silently renders an empty box and loses
+    // whatever was supposed to be in it. Views write `value:` on every other
+    // control, so it has to mean the same thing here.
+    else if (key === 'value' && String(tag).toLowerCase() === 'textarea') node.value = String(value);
     else if (key.startsWith('on') && typeof value === 'function') {
       node.addEventListener(key.slice(2).toLowerCase(), value);
     } else if (value === true) node.setAttribute(key, '');

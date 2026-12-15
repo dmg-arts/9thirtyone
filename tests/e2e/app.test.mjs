@@ -3119,12 +3119,30 @@ await step('a form can be saved as a template and reused', async () => {
     await (await rows[i].$('input.input')).fill(labels[i] || `Q${i}`);
   }
   await page.fill('input[placeholder^="e.g. AS200 Leadership"]', 'Template Source Event');
+  await page.fill('textarea.textarea', 'Answer about the instructor, not the course.');
 
   await page.click('button:has-text("Save as template")');
   await page.waitForSelector('dialog.modal', { timeout: 8000 });
+  // Whether the instructions travel is the question the modal has to answer,
+  // because the box they were typed in is behind it.
+  const modalText = await page.textContent('dialog.modal');
+  if (!/instructions come too/i.test(modalText)) {
+    throw new Error('the template modal does not say the instructions are saved with it');
+  }
   await page.fill('dialog input[type=text]', 'Standard block feedback');
   await page.click('dialog .btn--primary');
   await page.waitForTimeout(1500);
+
+  // Stored, not just typed. A template that keeps the questions and drops the
+  // sentence telling cadets how to read them is the bug this covers.
+  const stored = await page.evaluate(async () => {
+    const m = await import('/js/storage/index.js');
+    const forms = await m.db.listForms();
+    return forms.find((f) => f.isTemplate && f.name === 'Standard block feedback')?.description;
+  });
+  if (stored !== 'Answer about the instructor, not the course.') {
+    throw new Error(`the template stored its instructions as ${JSON.stringify(stored)}`);
+  }
 
   // A fresh form should now offer it under "Start from".
   await page.goto(`${BASE}#/instructor/create/new`, { waitUntil: 'networkidle' });
@@ -3149,6 +3167,16 @@ await step('starting from a template copies the questions, not links them', asyn
     throw new Error(`questions not loaded: ${JSON.stringify(values.slice(0, 3))}`);
   }
 
+  // The instructions are part of the standard wording, so they come with the
+  // questions — and the box has to actually show them, which is a separate
+  // thing from the draft holding them. Reading the rendered value covers both:
+  // a draft that carries the text into a box that cannot display it is, to
+  // whoever is typing, the same bug as not carrying it.
+  const shown = await page.inputValue('textarea.textarea');
+  if (shown !== 'Answer about the instructor, not the course.') {
+    throw new Error(`the instructions box reads ${JSON.stringify(shown)}`);
+  }
+
   // Editing the copy must not touch the stored template.
   const ids = await page.evaluate(async () => {
     const m = await import('/js/storage/index.js');
@@ -3160,6 +3188,63 @@ await step('starting from a template copies the questions, not links them', asyn
     [...document.querySelectorAll('.qrow')].length);
   if (!ids.length || !draftIds) throw new Error('template or draft empty');
   console.log(`       template kept ${ids.length} questions; draft has ${draftIds}`);
+});
+
+/**
+ * Reported from the beta: adding a question threw the page back to the top.
+ *
+ * The cursor check is the one with teeth, and it is the report's actual ask —
+ * "stay where the question space was created". Measured against the unfixed
+ * code, the viewport went 1511px to 1479px: it does not jump, it stays up at the
+ * card header where the two Add buttons are, while the new row is appended
+ * below every question already written.
+ *
+ * The position check below is therefore a regression guard, not evidence: it
+ * passes on the unfixed code too, so it proves nothing about the fix and is
+ * labelled as such rather than counted. What it would catch is somebody adding
+ * an explicit scroll-to-top to this view later.
+ */
+await step('adding a question keeps the page put and puts the cursor in it', async () => {
+  await signInAs(ADMIN_EMAIL, 'Capt Reyes');
+  await page.goto(`${BASE}#/instructor/create/new`, { waitUntil: 'networkidle' });
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForSelector('.qrow', { timeout: 12000 });
+
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  const before = await page.evaluate(() => window.scrollY);
+  if (!before) throw new Error('the creator does not scroll at this viewport, so this proves nothing');
+
+  // Clicked through the DOM, not through Playwright: a Playwright click scrolls
+  // the button into view first, which would be the test moving the page and
+  // then measuring its own work.
+  await page.$eval('.btn--sm:has-text("Written answer")', (b) => b.click());
+
+  const after = await page.evaluate(() => {
+    const boxes = [...document.querySelectorAll('[data-question-input]')];
+    const last = boxes[boxes.length - 1];
+    return {
+      y: window.scrollY,
+      questions: boxes.length,
+      cursorInNewest: Boolean(last) && document.activeElement === last,
+    };
+  });
+  if (after.questions !== 4) throw new Error(`question count went to ${after.questions}`);
+  if (!after.cursorInNewest) throw new Error('the cursor did not land in the new question');
+  if (!after.y) throw new Error('the view scrolled to the top, which nothing here should do');
+  console.log(`       cursor in question 4, view centred on it at ${after.y}px (was ${before}px)`);
+});
+
+await step('a redraw does not empty the instructions box', async () => {
+  // `el()` wrote `value` on the <textarea> as an attribute, which a textarea
+  // ignores — so the draft kept the text and the box went blank the moment
+  // anything redrew. Same symptom as losing it, from the writer's side.
+  await page.fill('textarea.textarea', 'Keep this sentence through a repaint.');
+  await page.$eval('.btn--sm:has-text("Rating question")', (b) => b.click());
+
+  const kept = await page.inputValue('textarea.textarea');
+  if (kept !== 'Keep this sentence through a repaint.') {
+    throw new Error(`the instructions box reads ${JSON.stringify(kept)} after a redraw`);
+  }
 });
 
 /* ---------- annual rollover ---------- */

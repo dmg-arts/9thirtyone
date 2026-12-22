@@ -387,8 +387,11 @@ build refuses to load rather than being silently downgraded. Add one in
   Drive access, Google enforces it.
 - **Anonymous feedback is anonymous in the data.** The sign-in identifies the
   cadet well enough to write a *receipt*, then is discarded. The response record
-  carries no name, so nothing links an answer to a person. Receipts live in
-  `receipts/`, a different folder from `responses/`.
+  carries no name, and taking part is recorded separately from what was said —
+  receipts live in `receipts/`, a different folder from `responses/`. What this
+  does **not** mean is that identification is impossible: a commander or
+  administrator can run `identifyRespondent`, an audited action that links a
+  response to its author. See *Anonymity and disclosure control* below.
 - **Cadet identity is authenticated.** Cadets sign in, so a submission receipt
   records a verified person rather than a typed claim, and nobody can burn a
   classmate's single submission.
@@ -398,6 +401,24 @@ build refuses to load rather than being silently downgraded. Add one in
   Access enables an *email sign-in* for installations with no Google Client ID,
   and that goes through the roster like any other: an address nobody added is
   refused, and the roles are the real ones.
+- **Two-factor authentication on the Det Google Account is a requirement, not
+  advice.** Every statement above reduces to "one account holds the data and
+  nobody else can get into it." A password alone does not make the second half
+  true, and that account holds the folder, the script and the deployment at
+  once. A detachment fielding this without 2FA has a different security model
+  from the one documented here.
+- **The folder stays shared with nobody, permanently.** Not a setup step — the
+  standing configuration. A single Editor added for convenience reads every
+  space, including the commander's, with nothing recording it.
+- **Direct mode is closed to a detachment with cadets.** Running without the
+  proxy requires every cadet to hold Editor access on the folder, which hands
+  every cadet everyone else's feedback. It is for a single-owner install with no
+  cadet accounts, and for development. Proxy mode is load-bearing security, not
+  a performance choice.
+- **The app records that an account signed in.** On first sign-in it writes one
+  audit entry and a dateless per-account marker carrying the Google `sub`, which
+  pins the roster entry to a specific Google identity. It records *that* someone
+  signed in, never what they looked at.
 - Nothing is transmitted anywhere except the detachment's own Google Drive.
 
 ---
@@ -424,6 +445,42 @@ again in one click.
 
 Attributed (non-anonymous) feedback is never withheld — the names are already
 attached, so withholding would cost visibility and buy nothing.
+
+### Deliberate identification
+
+A detachment can be legally obliged to identify the author of an anonymous
+response — a disclosure that triggers a reporting duty, or a law-enforcement
+request it cannot refuse. `identifyRespondent` is the controlled way to do that.
+The alternative is not that it never happens; it is somebody performing the same
+join by hand in Drive, where nothing records that it happened.
+
+- **Commander or administrator only.** Commander as well as administrator
+  because `SPACE_ACCESS` gives an admin only the shared space, so an admin-only
+  action could not identify the author of a response to a *commander's* request
+  — the case where the need is most likely to be real. `mayReach` still applies,
+  so an administrator stays confined to shared.
+- **Every call is audited, including the ones that find nothing.** The actor
+  comes from the verified token, not from anything the browser sent.
+- **Nothing reaches it while browsing.** No screen calls it to render a page; it
+  is an action somebody takes on purpose.
+
+**It is possible because receipts exist at all.** A receipt and its response
+share a moment in time, and that is the unavoidable cost of being able to say who
+still owes feedback. Removing the capability would not remove the join — it would
+only remove the record of anyone making it.
+
+**What to tell cadets.** That their answers are not attributed and are not read
+back to their name in the ordinary course of using the app. Not that
+identification is impossible: a detachment that promises that has promised
+something no software held in somebody's custody can deliver, and the promise is
+worse than the capability.
+
+### How long the audit trail lives
+
+Audit entries are kept **24 months**, then removed by `auditPrune` — about the
+length of an instructor's tenure, so the log outlives the people it records.
+Pruning runs at the July boundary, which makes 24 months a floor rather than an
+average. Nothing prunes automatically; an administrator has to run it.
 
 ---
 

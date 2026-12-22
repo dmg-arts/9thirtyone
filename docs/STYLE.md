@@ -152,6 +152,28 @@ side" as ordinary prose. That is correct. Do not reconcile them.
 
    Never say an instructor sees "only the feedback they created", "only their own", or anything else that draws a wall between instructors. The cadre demo deck said "results for the feedback they created" on 22 Oct, which is how this guard came to be written: cadre would have repeated it to twelve cadet-instructors, and the first one to open Responses & analysis would have found it untrue. This is an overclaim of *confidentiality*, which is the expensive kind — a cadet who was told their words stayed with cadre has been misled about who reads them, and no later correction unreads it.
 
+9. **Anonymity is not attribution-proof, and copy must not imply it is.** `identifyRespondent` in `ACTIONS` (`tools/proxy/Code.gs`) lets a commander or database administrator link an anonymous response to its author. Disclosed from 22 Dec 2026 by decision, after `how-to-guide.html` was found asserting that "no role anywhere in the app can reveal who wrote an anonymous answer" — which was false.
+
+   > Say: an answer is not attributed, and nobody reads it back to a name in the ordinary course of using the app. The exception is a deliberate, role-restricted, always-logged action that exists for the cases where a detachment is legally obliged to identify an author.
+
+   Never say *cannot be traced*, *impossible to identify*, *no one can tell who wrote it*, or *the link does not exist*. The stored record genuinely carries no name — that part is true and worth saying — but a receipt and its response share a moment in time, which is the unavoidable cost of being able to say who still owes feedback. **This is an overclaim of confidentiality, the expensive kind**, for the same reason as claim 8: a cadet told their answer could never be traced has been misled about something no software in somebody's Google account can deliver, and no later correction unreads it.
+
+10. **Two-factor authentication on the Det Google Account is a requirement of fielding the app, not advice.** One account holds the folder, the submission server and every response, so every other access claim in the documentation reduces to "nobody else can sign into that account."
+
+    > Say: a requirement. Hardware security keys, more than one enrolled, because a shared unit account whose second factor is one person's phone locks the detachment out the term they leave.
+
+    Never soften it to "recommended", "strongly encouraged", or "best practice".
+
+    **Do not go looking for a DoDI or DAFI to cite — the search was done on 22 Dec 2026 and came back empty.** Every DoD and Air Force issuance on authentication is scoped to DoD networks and DoD information systems, and this app is neither. Citing one anyway is the failure in guard 7: a reviewer disproves it by reading the issuance's own scope paragraph, and then has reason to doubt claims 1–5. Say instead that no such issuance requires it, that the requirement is ours, and that it rests on the architecture — one account holds everything, so a password alone does not make "only that account can read it" true. The only authority likely to actually bind is the **institution's** own rule for accounts handling student records, and copy should point the reader at that rather than assert one.
+
+    A further reason not to reach for DoD policy here: the nearest issuances that *do* mention personal accounts are about not conducting official business in them. Raising that thread in an install guide invites "why is detachment feedback in a Gmail account?" — a question already answered by the data-residency reasoning, and reframing a settled decision as a doubt costs more than the citation would buy.
+
+11. **Audit entries are kept for 24 months.** A specific number, protected for the same reason as claim 3: it is checkable. Pruning is an administrator action at a yearly boundary, so 24 months is a **floor, not an average**, and nothing happens automatically.
+
+    > Say: kept 24 months, then removed by an administrator; roughly an instructor's tenure, so the log outlives the people it records.
+
+    Never say "about two years", "indefinitely", or "until deleted".
+
 ---
 
 ## 5. Out of scope

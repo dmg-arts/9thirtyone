@@ -159,6 +159,10 @@ done by the submission server before anything reaches the screen.
 - The **Det Google Account** you already have — or a new one named for the unit,
   which takes about two minutes. What it must not be is a person's own account:
   the records would leave with them.
+- **Two-factor authentication on that account.** This is a requirement, not a
+  recommendation. One account holds the folder, the server and every cadet's
+  feedback, and everything below about who can read what assumes nobody else can
+  get into it. A password alone does not make that true.
 - Nothing at Google beyond that account. Sign-in runs through one verified
   application registered for the whole programme, so there is no Cloud project to
   create and no list of cadets to authorise. About 25 minutes, once, following the
@@ -187,12 +191,25 @@ so a single answer cannot be picked out by elimination.
 different file from the response, which is what lets the app say two cadets still
 owe feedback without attaching anyone's answers to their name.
 
-And the three limits that keep those honest:
+And the limits that keep those honest:
 
 **Removing names cannot change what someone wrote.** An answer describing a role
 only one person holds, or an incident only one person witnessed, identifies its
 author no matter what fields were stored. Treat anonymous feedback as feedback,
 not as statistics.
+
+**Anonymity is not attribution-proof, and a detachment should not claim it is.**
+A commander or administrator can deliberately identify the author of an anonymous
+response. It exists because a detachment can be legally required to — a
+disclosure that triggers a reporting duty, a request it cannot refuse — and
+because the alternative is the same thing done by hand in Drive with nothing
+recording it. It is restricted to those two roles, every use is written to the
+audit trail including the attempts that find nothing, and no screen reaches it
+while somebody is reading responses. The honest promise to a cadet is that their
+answer is not attributed and is not read back to their name in the ordinary
+course of using the app — not that identification is impossible. No software
+sitting in somebody's Google account can deliver the second, and promising it is
+worse than the capability itself.
 
 **The safety screen matches words, never meaning.** It checks written answers
 against word lists for hazing, harassment, discrimination, violence, self-harm,

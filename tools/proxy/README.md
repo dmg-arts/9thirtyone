@@ -47,6 +47,26 @@ You need the two values from your existing setup:
 | **Folder ID** | The long string in your Drive folder's URL, after `/folders/` |
 | **Client ID** | Settings → Storage, or Google Cloud → Credentials. Ends `.apps.googleusercontent.com` |
 
+**And one requirement, not a value: two-factor authentication must be switched on
+for the account that will hold this script.** That account holds the Drive
+folder, the script and the deployment — which means it holds every cadet's
+feedback. Everything in this document about who can read what assumes exactly one
+account has that access and that nobody else can get into it. A password alone
+does not make that true. Set it up before step 1, not afterwards.
+
+**No DoD or Air Force issuance requires this, and that is not a gap.** The
+DoDIs and DAFMANs on authentication are scoped to DoD networks and DoD
+information systems, and this is neither — it is a detachment's own Google
+account holding feedback from students who are not DoD employees. The
+requirement here is ours. It rests on the paragraph above rather than on a
+citation, which is the stronger position: the reader can verify it by looking at
+the account they just created.
+
+The policy that may genuinely bind is the institution's, not the Department's. A
+university with rules for accounts that handle student records may already
+require multi-factor authentication on this one. That is worth checking, and it
+is the only authority likely to apply.
+
 ---
 
 ## 1. Create the script
@@ -116,7 +136,7 @@ You need the two values from your existing setup:
    It now carries the proxy, so anyone who joins with it submits through the
    script and is never asked for Drive access.
 
-## 5. Take back the folder access nobody needs any more
+## 5. Folder access — take back what nobody needs, and keep it that way
 
 > **Only if you are upgrading an install from before 0.8.** A fresh install has
 > never shared the folder with anyone, so there is nothing here to take back.
@@ -130,6 +150,21 @@ The proxy stops *new* exposure. It does not revoke what you already granted.
    the proxy. Until they open it, their app still tries to reach Drive directly
    and will simply stop working once you remove their access — which is safe, but
    confusing if nobody warned them.
+
+**And then it stays that way. The folder is shared with nobody, permanently.**
+This is the standing configuration, not a step you complete once. Every claim in
+this document and in the security model rests on it: the proxy decides who may
+read what, and it can only decide that if there is no second path to the files.
+One Editor added for convenience — to let somebody "just grab the responses" —
+retires the whole access model, because that person then reads every space,
+including the commander's, with nothing recording that they did.
+
+**Direct mode is not an option for a detachment with cadets.** Running without the
+proxy requires giving every cadet Editor access to the folder, which means giving
+every cadet every other cadet's feedback. It exists for a single-owner install
+with no cadet accounts and for development. If you have cadets, you run the
+proxy; that is what makes proxy mode load-bearing security rather than a
+performance choice.
 
 ---
 
@@ -149,6 +184,34 @@ version — or, for a detachment you cannot reach, ask them for
 **Settings → Download diagnostics**, where it appears as `proxy.deployment.version`.
 Either way it is what distinguishes a detachment that redeployed from one that
 pasted the file and stopped.
+
+---
+
+## If the account changes hands
+
+A detachment outlives whoever set it up, so the folder and the script eventually
+move to the next person. Measured, not assumed:
+
+- **The `/exec` URL survives a transfer** — but only if the new owner opens
+  **Deploy → Manage deployments** and re-deploys *in place*. The deployment id
+  stays the same, so every installed device and every unredeemed join link keeps
+  working.
+- **What must not happen is *New deployment*.** That mints a different id, which
+  strands every device already set up and every join link already handed out.
+  There is no way to move them back; everyone has to be re-joined.
+- **The script keeps running as the original account** until that re-deploy. So a
+  handover that stops at "I transferred the folder" leaves the proxy reaching
+  Drive as somebody who may no longer be at the detachment.
+
+Take the outgoing owner's roster account to `active: false` rather than deleting
+it, so the audit trail still resolves the entries they wrote.
+
+Two cautions. A **Workspace** account (a `.edu` or organisational one) may refuse
+to transfer ownership outside its own domain at all, which is a decision for that
+university's administrators and not something this app can work around. And
+**verify the handover by opening the Drive folder as the new owner**, not just by
+loading the app — `doGet` answers happily from a deployment whose Drive access
+has quietly gone.
 
 ---
 
@@ -216,18 +279,27 @@ replaced.
 |---|---|---|
 | `bundle` | student | Their assignments, the forms to render them, what they have already answered |
 | `submit` | student | Writes one response and its receipt, under a lock |
-| `catalog` | instructor, cadre, commander, admin | Forms and requests |
-| `responses` | instructor, cadre, commander, admin | Responses and receipts for one request |
-| `allResponses` | instructor, cadre, commander, admin | Every response, for analysis across forms |
-| `roster` | instructor, cadre, commander, admin | The roster |
-| `audit` | commander, admin | Audit entries, newest first |
-| `overview` | instructor, cadre, commander, admin | Org record and headline counts |
+| `catalog` | instructor and above | Forms and requests |
+| `responses` | instructor and above | Responses and receipts for one request |
+| `allResponses` | instructor and above | Every response, for analysis across forms |
+| `roster` | instructor and above | The roster |
+| `overview` | instructor and above | Org record and headline counts |
+| `people` | instructor and above | Feedback grouped by the person it reflects on, **narrowed by role before it is sent** — an instructor gets their own, cadre the instructors they oversee, a commander everyone |
+| `peopleSummary` | instructor and above | A cheap landing summary for that same view |
 | `saveForm` `saveRequest` | instructor and above | Writes one record |
 | `deleteForm` `deleteRequest` | instructor and above | Removes one, with its responses |
+| `recordAudit` | instructor and above | Appends an entry; the actor comes from the token |
+| `audit` | commander, admin | Audit entries, newest first |
+| `identifyRespondent` | commander, admin | **Links an anonymous response to the cadet who wrote it.** Always audited — see *Breaking anonymity* below |
 | `deleteResponse` | admin, commander | Removes one response, **reason required** |
 | `accountCreate` `accountUpdate` `accountDelete` | admin | Roster changes, under a lock |
 | `rollover` | admin | Advances the whole roster in one call |
-| `recordAudit` | instructor and above | Appends an entry; the actor comes from the token |
+| `auditPrune` | admin | Deletes audit entries past the retention window |
+
+No action is reachable without roster membership. The script verifies the Google
+ID token, finds the caller in `users/users.json`, checks the account is active
+and then checks the role — in that order, before any action runs. An address
+nobody added gets nothing, whatever it asks for.
 
 ### Locked spaces
 
@@ -273,6 +345,50 @@ them as though the server had vouched for them.
 `allResponses` is the one call that can get large. A detachment with a term of
 feedback is comfortably inside Apps Script's limits; it is the first thing that
 will need paging if one runs for years.
+
+### Breaking anonymity, deliberately
+
+`identifyRespondent` links an anonymous response to the cadet who wrote it. It
+exists because a detachment can be legally obliged to identify an author — a
+disclosure that triggers a reporting duty, or a law-enforcement request it cannot
+refuse — and the alternative to a controlled, audited action is somebody doing
+the same join by hand in Drive, where nothing records that it happened.
+
+What constrains it:
+
+- **Commander or administrator only.** Commander as well as admin because an
+  administrator reaches only the shared space, so an admin-only action could not
+  identify the author of a response to a *commander's* request — the case where
+  the need is most likely to be real.
+- **Space access still applies.** `mayReach` is checked like any other read, so
+  an administrator stays confined to the shared space.
+- **Every call is audited**, including the ones that find nothing. The audit
+  entry names the actor from their token, not from anything the browser sent.
+- **It is a deliberate action, never a side effect.** No screen reaches it while
+  browsing responses; nothing calls it to render a page.
+
+What it does not do: it does not weaken the three-response threshold, change what
+is stored, or make any other read identify anyone. The response record still
+carries no name. The join is possible because a receipt and a response from the
+same submission share a moment in time, which is the unavoidable cost of being
+able to say who still owes feedback.
+
+**Be straight with cadets about this.** The honest claim is that their answers are
+not attributed and cannot be read back to their name in the ordinary course of
+using the app, not that identification is impossible. A detachment that promises
+the second has promised something no software in anyone's custody can deliver.
+
+### Audit retention
+
+Audit entries are kept for **24 months**, then pruned by `auditPrune`. Twenty-four
+months because that is about the length of an instructor's tenure, so the log
+outlives the people it records. Pruning happens at the July boundary, which makes
+24 months a floor rather than an average — an entry written in August survives
+nearly three years.
+
+Nothing prunes automatically. `auditPrune` is an administrator action and has to
+be run.
+
 
 ## Limits
 

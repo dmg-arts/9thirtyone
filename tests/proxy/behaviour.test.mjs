@@ -1923,6 +1923,116 @@ check('a request dated to open later refuses submissions too', () => {
   if (!/not opened/i.test(out.error)) throw new Error(out.error);
 });
 
+/** The same instant as `d`, spelled with an explicit UTC offset instead of `Z`. */
+function offsetSpelling(d, offsetMinutes) {
+  const shifted = new Date(d.getTime() + offsetMinutes * 60 * 1000);
+  const sign = offsetMinutes < 0 ? '-' : '+';
+  const abs = Math.abs(offsetMinutes);
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  return `${shifted.toISOString().replace(/\.\d{3}Z$/, '')}${sign}${hh}:${mm}`;
+}
+
+check('the same deadline spelled two ways gets the same verdict', () => {
+  // `pastDue` compares `new Date(dueAt).getTime()` against `Date.now()`, and its
+  // comment claims that "needs no timezone of its own". That claim is the reason
+  // an instructor in one timezone can set a deadline a cadet in another meets
+  // correctly, and nothing pinned it. Apps Script runs in the *script's*
+  // timezone rather than the machine's, so a regression here would not show up
+  // until it was in the field, on one detachment, for one cadet.
+  const proxy = detachment();
+  // Deliberately close to the boundary, and deliberately a *positive* offset.
+  // Thirty minutes past with `+11:00` means a server that ignored the offset
+  // would read the same string as ten and a half hours in the *future* and
+  // accept the submission — so the two spellings disagree and this goes red. An
+  // hour-old instant with `-05:00` would stay past under the same bug, and the
+  // test would pass while the thing it guards was broken.
+  const instant = new Date(Date.now() - 30 * 60 * 1000);
+  const spellings = { req_utc: instant.toISOString(), req_offset: offsetSpelling(instant, 11 * 60) };
+  const verdicts = {};
+  for (const [id, dueAt] of Object.entries(spellings)) {
+    proxy.root.put(['requests'], `${id}.json`, {
+      id, formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+      assignedUsernames: [], dueAt,
+    });
+    verdicts[id] = proxy.post({
+      action: 'submit', idToken: as('cadet'), requestId: id, answers: { q1: 7 },
+    }).ok;
+  }
+  if (verdicts.req_utc !== verdicts.req_offset) {
+    throw new Error(`one instant, two verdicts — Z=${verdicts.req_utc} offset=${verdicts.req_offset}`);
+  }
+  if (verdicts.req_utc !== false) {
+    throw new Error('a half-hour-old deadline was enforced in neither spelling');
+  }
+});
+
+check('a deadline that passed a minute ago is already enforced', () => {
+  // The day-apart checks above pin the direction but not the tightness: a check
+  // comparing calendar days rather than instants would pass every one of them.
+  // The case that actually happens is a cadet submitting just after midnight on
+  // the due date, which is minutes past, not a day.
+  const proxy = detachment();
+  const inSeconds = (s) => new Date(Date.now() + s * 1000).toISOString();
+
+  proxy.root.put(['requests'], 'req_justlate.json', {
+    id: 'req_justlate', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], dueAt: inSeconds(-60),
+  });
+  if (proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_justlate', answers: { q1: 7 },
+  }).ok) throw new Error('a deadline sixty seconds past was still accepting submissions');
+
+  // And the half that keeps it honest, at the same granularity.
+  proxy.root.put(['requests'], 'req_justsoon.json', {
+    id: 'req_justsoon', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], dueAt: inSeconds(600),
+  });
+  const soon = proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_justsoon', answers: { q1: 7 },
+  });
+  if (!soon.ok) throw new Error(`a deadline ten minutes away was refused: ${soon.error}`);
+});
+
+check('a closed request says it is closed, not that the deadline passed', () => {
+  // Both refusals apply to a request closed after its due date, and the cadet
+  // sees exactly one sentence. The order in `doPost` decides which, so pin it:
+  // "closed" is the state an instructor acts on, and the deadline message sends
+  // the cadet to ask for a reopen that would not help while the status stands.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_both.json', {
+    id: 'req_both', formId: 'form_1', status: 'closed', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], dueAt: inDays(-1),
+  });
+  const out = proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_both', answers: { q1: 7 },
+  });
+  if (out.ok) throw new Error('a closed, past-due request accepted a submission');
+  if (!/closed/i.test(out.error)) throw new Error(`leads with the wrong refusal: ${out.error}`);
+});
+
+check('a past-due request stays in the cadet bundle, so the client can say why', () => {
+  // `buildBundle` deliberately does not filter the window. The cadet is meant to
+  // see a greyed card carrying a reason from `whyClosed`, not a request that
+  // silently vanished — and a vanished request is indistinguishable from one
+  // that was never issued. Filtering the bundle would read as tidying up and
+  // would delete the only explanation the cadet ever gets.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_stale.json', {
+    id: 'req_stale', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], dueAt: inDays(-1),
+  });
+  const bundle = proxy.post({ action: 'bundle', idToken: as('cadet') }).bundle;
+  if (!bundle.requests.map((r) => r.id).includes('req_stale')) {
+    throw new Error('the bundle dropped a past-due request, so the cadet is told nothing');
+  }
+  // Offered, and still refused — which is the pair that makes the greyed card
+  // honest rather than decorative.
+  if (proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_stale', answers: { q1: 7 },
+  }).ok) throw new Error('offered and accepted — the window is not enforced at all');
+});
+
 /* ------------------------------------------------------------------ *
  * the audit read — 1.5.0
  * ------------------------------------------------------------------ */

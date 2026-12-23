@@ -150,9 +150,23 @@ thousands of Drive API calls on the landing page. Each form keeps a
 screen costs a fixed ~6 reads no matter how much feedback exists. Rebuild them
 from Database Administration if a restore ever leaves them stale.
 
-**An offline write queue.** Cadets fill these out on classroom wifi. A
-submission made offline is stored in IndexedDB, shown as pending in the header,
-and replayed automatically on reconnect — never silently lost.
+**An offline write queue — direct mode only.** Cadets fill these out on
+classroom wifi. A submission made offline is stored in IndexedDB, shown as
+pending in the header, and replayed automatically on reconnect.
+
+**It does not cover proxy mode, which is the mode a detachment with cadets must
+run.** `js/views/student.js` sends a proxy submission through `submitViaProxy`,
+which never reaches `runWrite`, and renders the result with `queued` hardcoded
+`false` — so "Saved — waiting for a connection" is unreachable there by
+construction. A cadet who loses signal mid-form is told the submission failed,
+and with no draft persistence their answers go with it. Measured on staging
+23 Dec 2026; see Known limits.
+
+Porting the queue is not mechanical. `submitViaProxy`'s own comment argues
+correctly that replaying a submission is normally wrong, because an attempt that
+succeeded but lost its answer comes back as "you have already submitted" — so a
+replay has to treat that refusal as **success**. The data is safe either way,
+since the server dedupes under the lock; only the message is wrong.
 
 **Writes that cannot collide.** A submission writes exactly two files, both on
 paths nobody else touches: its own response, and its own receipt at
@@ -632,6 +646,15 @@ This paragraph used to carry a caveat that the only live test was Alpha 0.4 and
 predated the `drive.file` change in 0.15. That stopped being true some releases
 ago and the caveat outlived it, which is worth noting here because a stale
 disclaimer costs the same credibility as a stale claim.
+
+**A submission cannot be made offline in proxy mode, and five documents said it
+could.** The write queue is real and works in direct mode; the proxy path
+bypasses it entirely. Measured on staging 23 Dec 2026 — two submissions attempted
+with the connection down failed in 4 ms and 6 ms, with `queue.pending: 0`. The
+documentation has been corrected rather than the code, because the fix is client
+work and the claim was live. What a cadet actually loses is both halves at once:
+the submission fails *and* nothing preserves what they typed, because draft
+persistence has not shipped either. Both are in the client plan.
 
 What follows is what the app genuinely does not do, or does imperfectly.
 

@@ -146,6 +146,12 @@ side" as ordinary prose. That is correct. Do not reconcile them.
 
    Never say "no outside libraries" flat. A detachment's IT reviewer disproves it in five minutes and then has reason to doubt claims 1–5, which are true and matter far more.
 
+7b. **"Works offline" needs its half stated, and five documents got this wrong.** The app *opens* offline — the shell is precached and a cadet's issued feedback is held on the device — but **submitting needs a connection in proxy mode**, which is the mode every detachment with cadets must run. The queue in `js/storage/queue.js` is real and covers direct mode only; `submitViaProxy` never reaches `runWrite`. Corrected 23 Dec 2026 in `README.md`, `docs/WHY.md` (twice), `privacy.html`, `user-introduction.html` and `overview.html`.
+
+   > Say: it opens offline; submitting needs a signal. And, to a cadet, that a part-finished answer is not saved — so submit in range rather than filling it in to send later.
+
+   Never say "it works offline" unqualified, "answers written with no signal are held and sent when the connection returns", or anything naming IndexedDB or a pending indicator on the submit path. This is guard 7's failure mode with a wider blast radius: it was in the cadet-facing introduction and the privacy policy, it is disproved by turning off wifi, and the cadet it misleads loses their answers finding out. **If the proxy queue ships, this guard is what gets reverted — not before.**
+
 8. **Instructors read the whole shared space, and copy must not imply otherwise.** `allResponses` and `catalog` are open to the instructor role (`ACTIONS` in `tools/proxy/Code.gs`); only the By-instructor view is narrowed, server-side in `readPeople`. Confirmed open by decision on 23 Oct 2026, because a detachment's instructors are cadet upperclassmen teaching lowerclassmen and analysis is what the role is for — see the header of `js/people-scope.js`.
 
    > Say: every instructor can read the detachment's shared feedback, and By instructor shows them their own results.

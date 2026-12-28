@@ -2101,6 +2101,70 @@ check('a closed request still reaches the cadet, so the card can say why', () =>
   }
 });
 
+check('a window that closes before it opens is refused outright', () => {
+  // Found on staging 28 Dec 2026. Nothing downstream catches it, because the
+  // two halves never fail together: `opensLater` refuses until the open date,
+  // `pastDue` refuses from then on, and a request dated to open later is never
+  // announced — so it fails completely and tells nobody.
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: {
+      id: 'req_impossible', formId: 'form_1', status: 'open', asClass: 'AS200',
+      space: 'shared', assignedUsernames: [], opensAt: inDays(1), dueAt: inDays(-1),
+    },
+  });
+  if (out.ok) throw new Error('a request that closes before it opens was stored');
+  if (proxy.root.read(['requests'], 'req_impossible.json')) {
+    throw new Error('refused, and written anyway');
+  }
+  // Cadre read `result.error` verbatim, so it carries the fix as well as the fault.
+  if (!/close before it opens/i.test(out.error)) throw new Error(out.error);
+  if (out.error.split('.').filter((part) => part.trim()).length < 2) {
+    throw new Error(`names the fault but not what to check: ${out.error}`);
+  }
+});
+
+check('one date in both fields is a legitimate single-day window', () => {
+  // The half that keeps the guard from being a blanket refusal. `fromDateInput`
+  // gives Opens the start of its day and Due the end of the same one, so the two
+  // values sit a full day apart and are not a contradiction.
+  //
+  // What this pins against is the plausible wrong implementation: comparing the
+  // calendar dates rather than the instants. `opensAt.slice(0, 10) >=
+  // dueAt.slice(0, 10)` reads as equivalent and refuses every single-day window
+  // — verified by mutation, 28 Dec 2026. Switching the real comparison from `>`
+  // to `>=` does *not* redden this check, because a start-of-day and an
+  // end-of-day instant are never equal; that mutation was tried first and
+  // passed, which is why it is named here rather than left as the assumption.
+  const proxy = detachment();
+  const day = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const out = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: {
+      id: 'req_oneday', formId: 'form_1', status: 'open', asClass: 'AS200',
+      space: 'shared', assignedUsernames: [],
+      opensAt: `${day}T00:00:00.000Z`, dueAt: `${day}T23:59:59.000Z`,
+    },
+  });
+  if (!out.ok) throw new Error(`a one-day window was refused: ${out.error}`);
+});
+
+check('an unreadable date does not trip the window guard', () => {
+  // Same reasoning as `pastDue`, which leaves an unparseable due date
+  // answerable: refuse a conflict that can be proved, never one that cannot be
+  // read. A date this guard cannot parse is a different fault and not this one.
+  const proxy = detachment();
+  const out = proxy.post({
+    action: 'saveRequest', idToken: as('instructor'),
+    request: {
+      id: 'req_vague', formId: 'form_1', status: 'open', asClass: 'AS200',
+      space: 'shared', assignedUsernames: [], opensAt: 'whenever', dueAt: inDays(-1),
+    },
+  });
+  if (!out.ok) throw new Error(`an unreadable opening date was treated as a conflict: ${out.error}`);
+});
+
 check('the unopened refusal reads as a whole thought, like the deadline one', () => {
   // The check the 1.5.0 plan found had been applied to one refusal and not its
   // mirror. Same shape as the deadline test above, deliberately.

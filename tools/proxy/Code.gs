@@ -81,7 +81,7 @@ var PROXY_VERSION = '1.5.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = '648df7f7';
+var BUILD = '8804a6d5';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
@@ -1465,6 +1465,33 @@ function saveRequestInSpace(root, account, request) {
         + 'instead.');
     }
     request.anonymous = existing.request.anonymous;
+  }
+
+  // A window that closes before it opens, refused rather than stored. Found on
+  // staging 28 Dec 2026 by dating a request to open tomorrow and close today.
+  //
+  // Nothing downstream catches it, and the reason it is silent is that the two
+  // halves never fail at the same time. Until the open date `opensLater` hides
+  // the request and refuses submissions; from that moment `pastDue` refuses
+  // them for good. A cadet never sees an answerable form — only, the day after
+  // it was already dead, a card saying the deadline has passed. Nor does
+  // anybody get told: a request dated to open later is never announced, by
+  // design, so the instructor who made the mistake gets no signal from the
+  // notification either. It fails completely and quietly, which is the
+  // combination worth spending a guard on.
+  //
+  // `dueAt` is the end of its day and `opensAt` the start of its own, so one
+  // date in both fields is a legitimate single-day window and has to stay
+  // allowed — only a strictly later open date is a contradiction. An
+  // unparseable date is left alone for the same reason `pastDue` leaves one
+  // answerable: this refuses a conflict it can prove, not one it cannot read.
+  if (request.opensAt && request.dueAt) {
+    var opensMs = new Date(request.opensAt).getTime();
+    var dueMs = new Date(request.dueAt).getTime();
+    if (!isNaN(opensMs) && !isNaN(dueMs) && opensMs > dueMs) {
+      return fail('This feedback is set to close before it opens, so nobody could ever answer '
+        + 'it. Check the opening and due dates.');
+    }
   }
 
   // Stamped from the token, never accepted from the body — a client that could

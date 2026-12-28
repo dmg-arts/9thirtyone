@@ -780,6 +780,16 @@ async function drawCreator(root, params, panel) {
     if (draft.audience === 'some' && !draft.assignedUsernames.length) {
       return 'Select at least one cadet, or switch to everyone.';
     }
+    // Caught here as well as on the server, because this is where the two dates
+    // are on screen together and the person who can fix them is looking at it.
+    // `fromDateInput` gives Opens the start of its day and Due the end of its
+    // own, so one date in both fields is a valid single-day window — only an
+    // opening date strictly after the due date can never be answered.
+    if (draft.opensAt && draft.dueAt
+      && new Date(draft.opensAt).getTime() > new Date(draft.dueAt).getTime()) {
+      return 'This would close before it opens, so nobody could answer it. '
+        + 'Check the opening and due dates.';
+    }
     return null;
   }
 

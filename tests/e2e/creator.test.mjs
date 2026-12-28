@@ -1,0 +1,232 @@
+/**
+ * Drives the form creator the way a cadre member drives it, and fails on any
+ * synchronous throw.
+ *
+ *     node tests/e2e/creator.test.mjs        (needs a server on 8123)
+ *
+ * WHY THIS SUITE EXISTS
+ *
+ * The diagnostics files from the live beta have carried
+ * `{where: 'client', code: 'error', routes: ['/instructor/create/:id']}` since
+ * 14 December 2026, climbing 4 -> 5 -> 8 -> 10 across four captures, and nobody
+ * has ever seen it happen. The reason nobody has is deliberate: `js/app.js`
+ * records that counter from `window.addEventListener('error')` and renders
+ * nothing, on the grounds that a toast on top of a half-drawn screen tells
+ * somebody what they can already see.
+ *
+ * `code: 'error'` is set only when `event.error` is present, which narrows it
+ * to a **synchronous** throw — an unhandled rejection records as
+ * `unhandled-rejection` and a missing stylesheet or image as `resource`. That
+ * matters, because `el()` in `js/util.js` attaches every handler with a bare
+ * `addEventListener` and no wrapper, so a throw inside a click or input handler
+ * reaches `window.onerror` untouched, while anything `await`ed cannot. Playwright's
+ * `pageerror` is that same channel, so this suite is the counter made visible.
+ *
+ * WHAT IT DOES AND DOES NOT PROVE
+ *
+ * It runs green as written, on 28 December 2026, which is a real result and not
+ * a vacuous one: it says the create and edit paths do not throw in local
+ * backend mode with this data. It has **not** reproduced the live counter, and
+ * two differences remain. The suite cannot drive proxy mode at all — the same
+ * structural blind spot that let a documented offline submission ship when
+ * proxy mode had none — and a detachment's roster carries 49 cadets and 26
+ * reusable forms where this one carries a handful.
+ *
+ * So treat it as a regression guard that happens to have been written during a
+ * bug hunt, rather than as the hunt's conclusion. If the counter is ever
+ * explained, the explanation belongs here as a step.
+ *
+ * NOTE ON READING THE OUTPUT
+ *
+ * A synchronous throw does not fail the step it happened in — the step carries
+ * on and still prints `ok`, because the throw was silent on the page exactly as
+ * it is in production. It fails the *suite*, at the end, with the stack. That
+ * asymmetry is deliberate and mirrors the app: the counter it exists to explain
+ * was invisible for the same reason.
+ *
+ * Both halves were verified by mutation on 28 December 2026: a `throw` in the
+ * add-question click handler, and a field access in the audience filter that
+ * only evaluates once a search term is present. The second is worth knowing
+ * about — it reddened this suite **once per keystroke**, which is the shape a
+ * counter climbing in small multiples would have.
+ */
+
+import { chromium } from 'playwright';
+import { launchOptions } from '../../tools/browser.mjs';
+
+const BASE = process.env.BASE_URL || 'http://127.0.0.1:8123/index.html';
+const ADMIN = 'capt.reyes@det025.edu';
+const errors = [];
+
+const browser = await chromium.launch(launchOptions());
+const ctx = await browser.newContext({ viewport: { width: 1180, height: 950 } });
+const page = await ctx.newPage();
+
+/*
+ * Google Identity Services initialises against a real, verified Client ID and
+ * is refused, because 127.0.0.1 is not an authorised origin for it and never
+ * should be. Matched narrowly rather than ignoring console errors wholesale —
+ * see the same list in `app.test.mjs`, which this mirrors on purpose.
+ */
+const EXPECTED_ON_LOCALHOST = [
+  /origin is not allowed for the given client ID/i,
+  /accounts\.google\.com.*\b403\b|Failed to load resource.*\b403\b/i,
+];
+
+/** The step in progress, so a throw can be attributed to what provoked it. */
+let during = 'startup';
+
+page.on('pageerror', (e) => {
+  // The whole point of the suite. A stack is filenames and line numbers, which
+  // is what the diagnostics counter deliberately cannot carry.
+  errors.push(`SYNCHRONOUS THROW during "${during}": ${e.message}`);
+  console.log(`\n  !! ${e.message}`);
+  console.log(`     ${(e.stack || '').split('\n').slice(1, 5).join('\n     ')}\n`);
+});
+page.on('console', (m) => {
+  if (m.type() !== 'error') return;
+  const text = m.text();
+  if (!EXPECTED_ON_LOCALHOST.some((re) => re.test(text))) errors.push(`CONSOLE: ${text}`);
+});
+
+const step = async (label, fn) => {
+  during = label;
+  try { await fn(); console.log(`  ok   ${label}`); }
+  catch (e) { console.log(`  FAIL ${label}: ${e.message.split('\n')[0]}`); errors.push(label); }
+};
+
+/* ---------------- install, local backend, an administrator ---------------- */
+
+await step('install the detachment and claim it', async () => {
+  await page.goto(BASE, { waitUntil: 'networkidle' });
+  await page.click('.btn--lg:has-text("I am creating this detachment")');
+  await page.waitForSelector('.wizard');
+  await page.fill('.wizard input[type=text]', 'Det 025');
+  await page.click('.wizard .btn--primary');
+  await page.waitForSelector('.choice-list');
+  await page.click('input[value="local"]', { force: true });
+  await page.click('.wizard .btn--primary');
+  await page.waitForSelector('.notice--warn');
+  await page.click('.wizard .btn--primary');
+  await page.waitForSelector('.tree');
+  await page.click('.wizard .btn--lg');
+  await page.waitForSelector('.role-grid', { timeout: 10000 });
+
+  await page.goto(`${BASE}#/admin`, { waitUntil: 'networkidle' });
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.evaluate(async (email) => {
+    const a = await import('/js/auth.js');
+    await a.signInWithGoogle({ email, emailVerified: true, name: 'Capt Reyes', sub: 'sub-admin' });
+  }, ADMIN);
+});
+
+await step('put cadets on the roster, so the audience picker has rows', async () => {
+  const made = await page.evaluate(async () => {
+    const a = await import('/js/auth.js');
+    const names = [['cadet.alpha@det025.edu', 'Alpha Ann'], ['cadet.bravo@det025.edu', 'Bravo Ben'],
+      ['cadet.cole@det025.edu', 'Cole Cara']];
+    for (const [email, name] of names) {
+      await a.createAccount({ email, name, roles: ['student'], asClass: 'AS200' });
+    }
+    return (await a.listStudents()).length;
+  });
+  if (made < 3) throw new Error(`only ${made} cadets on the roster`);
+});
+
+/* ---------------- the create path ---------------- */
+
+await step('open the creator and fill it out', async () => {
+  await page.goto(`${BASE}#/instructor/create/new`, { waitUntil: 'networkidle' });
+  await page.waitForSelector('.page-title', { timeout: 10000 });
+  await page.fill('input[type=text]', 'Leadership Lab Week 3');
+  // `add()` pushes a question, redraws, and focuses the new box by
+  // interpolating its id into a CSS selector — a synchronous handler path.
+  await page.click('button:has-text("Rating question")');
+  await page.click('button:has-text("Written answer")');
+  const boxes = await page.$$('[data-question-input]');
+  if (!boxes.length) throw new Error('no question inputs rendered');
+  for (let i = 0; i < boxes.length; i++) await boxes[i].fill(`Question ${i + 1}`);
+});
+
+await step('set an opening and a due date', async () => {
+  const dates = await page.$$('input[type=date]');
+  if (dates.length < 2) throw new Error(`expected two date inputs, found ${dates.length}`);
+  await dates[0].fill('2027-02-01');
+  await dates[1].fill('2027-02-28');
+});
+
+await step('narrow the audience and filter the cadet list', async () => {
+  // Typing is the part that matters. `paint()` only evaluates
+  // `s.name.toLowerCase()` and `s.username.includes(term)` when a term is
+  // present, so an empty box never reaches either expression.
+  await page.click('input[value="some"]', { force: true });
+  await page.waitForSelector('input[type=search]', { timeout: 5000 });
+  await page.type('input[type=search]', 'alpha', { delay: 60 });
+  await page.waitForTimeout(300);
+  await page.fill('input[type=search]', '');
+  await page.click('button:has-text("Select all")');
+  await page.click('button:has-text("Clear")');
+  await page.click('button:has-text("Select all")');
+});
+
+await step('preview the form', async () => {
+  await page.click('button:has-text("Preview")');
+  await page.waitForTimeout(500);
+  const close = await page.$('button:has-text("Close")');
+  if (close) await close.click();
+  await page.waitForTimeout(200);
+});
+
+await step('remove a question and add another', async () => {
+  const bin = await page.$$('button:has-text("Remove")');
+  if (bin.length) await bin[0].click();
+  await page.waitForTimeout(150);
+  await page.click('button:has-text("Written answer")');
+  const boxes = await page.$$('[data-question-input]');
+  await boxes[boxes.length - 1].fill('Replacement question');
+});
+
+await step('save it as a draft', async () => {
+  await page.click('button:has-text("Save draft")');
+  await page.waitForTimeout(1200);
+});
+
+/* ---------------- the edit path, where :id is a real record ---------------- */
+
+let requestId = null;
+await step('the draft was stored', async () => {
+  requestId = await page.evaluate(async () => {
+    const d = await import('/js/data-source.js');
+    return ((await d.loadCatalog()).requests || [])[0]?.id || null;
+  });
+  if (!requestId) throw new Error('nothing was saved');
+});
+
+await step('re-open it for editing', async () => {
+  await page.goto(`${BASE}#/instructor/create/${requestId}`, { waitUntil: 'networkidle' });
+  // The edit path alone fetches the response count to decide between Delete and
+  // Close, and remounts a slot when it arrives.
+  await page.waitForSelector('.page-title:has-text("Edit feedback form")', { timeout: 10000 });
+  await page.waitForTimeout(1200);
+});
+
+await step('add a question while editing, then issue it', async () => {
+  await page.click('button:has-text("Rating question")');
+  const boxes = await page.$$('[data-question-input]');
+  await boxes[boxes.length - 1].fill('Added while editing');
+  await page.click('button:has-text("Issue to cadets")');
+  await page.waitForTimeout(1500);
+});
+
+await step('re-open the issued request', async () => {
+  await page.goto(`${BASE}#/instructor/create/${requestId}`, { waitUntil: 'networkidle' });
+  await page.waitForSelector('.page-title', { timeout: 10000 });
+  await page.waitForTimeout(1200);
+});
+
+await browser.close();
+console.log('\n' + (errors.length
+  ? `${errors.length} problem(s):`
+  : 'The form creator drew, edited and issued without throwing.'));
+for (const e of [...new Set(errors)]) console.log('  - ' + e);
+process.exit(errors.length ? 1 : 0);

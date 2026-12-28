@@ -180,6 +180,12 @@ side" as ordinary prose. That is correct. Do not reconcile them.
 
     Never say "about two years", "indefinitely", or "until deleted".
 
+12. **A cadet's device receives only issued feedback.** `buildBundle` (`tools/proxy/Code.gs`) drops drafts, and requests dated to open later, before the response is built — so an unissued form's questions and title never reach the browser. Added 28 Dec 2026, when the filter was found missing: the client hid both states at render and nothing stopped the device from holding them.
+
+    > Say: a form that has not been issued is not sent to the device, so there is nothing on it to find early.
+
+    Never extend the promise to *past-due* or *closed* feedback. Those are still sent, deliberately, so the cadet can read a card explaining why they cannot answer — a blanket "your device only holds what you can answer right now" is false, and the asymmetry is the design rather than an oversight. Never describe the old behaviour as harmless on the grounds that the list hid it: hiding at render is not a control against the person holding the browser, and saying so invites a reviewer to check.
+
 ---
 
 ## 5. Out of scope

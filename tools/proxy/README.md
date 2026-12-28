@@ -277,7 +277,7 @@ replaced.
 
 | Action | Who | What comes back |
 |---|---|---|
-| `bundle` | student | Their assignments, the forms to render them, what they have already answered |
+| `bundle` | student | Their assignments, the forms to render them, what they have already answered. Issued work only — a draft, or a request dated to open later, is not sent to the device at all |
 | `submit` | student | Writes one response and its receipt, under a lock |
 | `catalog` | instructor and above | Forms and requests |
 | `responses` | instructor and above | Responses and receipts for one request |

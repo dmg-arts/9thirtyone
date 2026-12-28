@@ -81,7 +81,7 @@ var PROXY_VERSION = '1.5.0';
  * the suite rather than deploying a marker that quietly describes the previous
  * build.
  */
-var BUILD = '365210a9';
+var BUILD = '648df7f7';
 
 /** Refuse anything larger; a submission is a few KB at most. */
 var MAX_BODY_BYTES = 96 * 1024;
@@ -593,17 +593,26 @@ function doPost(e) {
     //
     // Both refusals reach a cadet as `Could not submit: <this sentence>` in a
     // toast with no wrapper, so each has to read as a whole thought — the same
-    // constraint the answered-request refusal was written to in 1.4. The
-    // wording is taken from `whyClosed` in `js/views/student.js` on purpose, so
-    // the cadet who meets the refusal and the cadet who sees the greyed-out
-    // card are told the same thing in the same words.
+    // constraint the answered-request refusal was written to in 1.4.
     //
-    // These are not theoretical. The client filters both out of the cadet's
-    // list, so the only way to reach them is a stale open tab, a queued
-    // submission that drains after the deadline, or a request hand-built
-    // against the endpoint. The first two are ordinary.
+    // The *actionable* half is taken from `whyClosed` in `js/views/student.js`,
+    // so a cadet who meets the refusal and a cadet who reads the card are told
+    // to do the same thing. Neither sentence here names a date, and that is the
+    // one place the two deliberately part company: `whyClosed` runs in the
+    // cadet's own browser and formats the date in the cadet's own timezone,
+    // while this script's timezone is the owner's. A date named here could be a
+    // day out, so the refusal points at the person who knows instead. Claiming
+    // these match "in the same words" is what this comment said until 1.5.0,
+    // and it was never true of the first one.
+    //
+    // These are not theoretical, but they are narrow. The client hides both
+    // from the cadet's list, and `buildBundle` no longer sends an unopened
+    // request at all, so what is left is a tab opened before the instructor
+    // moved the date, a queued submission that drains after the deadline, or a
+    // request hand-built against the endpoint. The first two are ordinary.
     if (opensLater(request)) {
-      return fail('That feedback has not opened yet.');
+      return fail('That feedback has not opened yet. '
+        + 'Your instructor can tell you when it opens.');
     }
     if (pastDue(request)) {
       return fail('The deadline for that feedback has passed. '
@@ -1053,6 +1062,26 @@ function buildBundle(root, account) {
       var request = rows[r];
       if (!request || !request.id) continue;
       if (!isAddressedTo(request, account)) continue;
+      // Unissued work does not travel, 1.5.0.
+      //
+      // A draft and a request dated to open later are both dropped by
+      // `candidateRequests` in `js/views/student.js`, so the cadet is never
+      // shown either one. Sending them anyway put the full question text — and
+      // a title that can name the person the feedback is about — into the
+      // browser of someone the instructor has not issued it to, where the
+      // network tab reads it in a click. Hiding at render was the only control,
+      // and a client-side filter is not a control against the person holding
+      // the client.
+      //
+      // Deliberately narrower than "filter the window". A past-due or closed
+      // request stays in the bundle: the cadet is meant to see it as a card
+      // carrying a reason from `whyClosed`, and dropping it would delete the
+      // only explanation they ever get. That is the same asymmetry the submit
+      // refusals below follow — `opensAt` hides, `dueAt` shows and blocks —
+      // and the reason this filter names two states rather than calling the
+      // window helpers as a pair.
+      if (String(request.status || '') === 'draft') continue;
+      if (opensLater(request)) continue;
       request.space = spaces[s];
       requests.push(request);
       if (request.formId) formIds[request.formId] = true;

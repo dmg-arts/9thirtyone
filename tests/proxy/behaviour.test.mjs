@@ -2012,11 +2012,17 @@ check('a closed request says it is closed, not that the deadline passed', () => 
 });
 
 check('a past-due request stays in the cadet bundle, so the client can say why', () => {
-  // `buildBundle` deliberately does not filter the window. The cadet is meant to
-  // see a greyed card carrying a reason from `whyClosed`, not a request that
-  // silently vanished — and a vanished request is indistinguishable from one
-  // that was never issued. Filtering the bundle would read as tidying up and
-  // would delete the only explanation the cadet ever gets.
+  // `buildBundle` filters the opening half of the window and not the closing
+  // half, which is the asymmetry worth pinning. The cadet is meant to see a card
+  // carrying a reason from `whyClosed`, not a request that silently vanished —
+  // and a vanished request is indistinguishable from one that was never issued.
+  // Filtering this end of the window would read as tidying up and would delete
+  // the only explanation the cadet ever gets.
+  //
+  // Written on 23 Dec 2026 as "deliberately does not filter the window", which
+  // the 1.5.0 draft and `opensAt` filter made half wrong. The three checks
+  // below are the other half, and this one is the guard against a later reading
+  // of them that filters everything.
   const proxy = detachment();
   proxy.root.put(['requests'], 'req_stale.json', {
     id: 'req_stale', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
@@ -2031,6 +2037,88 @@ check('a past-due request stays in the cadet bundle, so the client can say why',
   if (proxy.post({
     action: 'submit', idToken: as('cadet'), requestId: 'req_stale', answers: { q1: 7 },
   }).ok) throw new Error('offered and accepted — the window is not enforced at all');
+});
+
+const CANARY = 'ask-about-the-flight-commander';
+
+/**
+ * Seeds a request whose form carries a sentence nothing else in the fixture
+ * contains, so "did the questions travel" can be asked of the whole bundle
+ * rather than of the keys we remembered to look at.
+ */
+function unissued(proxy, id, extra) {
+  proxy.root.put(['forms'], `form_${id}.json`, {
+    id: `form_${id}`,
+    name: 'Unissued',
+    sections: [{ title: 'Section', items: [{ id: 'q1', type: 'text', label: CANARY }] }],
+  });
+  var record = {
+    id: `req_${id}`, formId: `form_${id}`, title: `${CANARY} title`,
+    asClass: 'AS200', space: 'shared', assignedUsernames: [],
+  };
+  for (const key of Object.keys(extra)) record[key] = extra[key];
+  proxy.root.put(['requests'], `req_${id}.json`, record);
+}
+
+check('a draft never reaches the cadet, questions and title included', () => {
+  // The client drops `status === 'draft'` at render. That hid it from the
+  // screen and not from the browser, which is a different thing.
+  const proxy = detachment();
+  unissued(proxy, 'draft', { status: 'draft' });
+  const bundle = proxy.post({ action: 'bundle', idToken: as('cadet') }).bundle;
+  if (bundle.requests.map((r) => r.id).includes('req_draft')) {
+    throw new Error('a draft was sent to a cadet');
+  }
+  if (bundle.forms.form_draft) throw new Error('a draft form was sent to a cadet');
+  if (JSON.stringify(bundle).includes(CANARY)) {
+    throw new Error('the draft question text reached the cadet by some other route');
+  }
+});
+
+check('a request dated to open later never reaches the cadet either', () => {
+  const proxy = detachment();
+  unissued(proxy, 'early', { status: 'open', opensAt: inDays(7) });
+  const bundle = proxy.post({ action: 'bundle', idToken: as('cadet') }).bundle;
+  if (bundle.requests.map((r) => r.id).includes('req_early')) {
+    throw new Error('an unopened request was sent to a cadet');
+  }
+  if (bundle.forms.form_early) throw new Error('an unopened form was sent to a cadet');
+  if (JSON.stringify(bundle).includes(CANARY)) {
+    throw new Error('the unopened question text reached the cadet by some other route');
+  }
+});
+
+check('a closed request still reaches the cadet, so the card can say why', () => {
+  // The over-filtering guard, and the reason the filter names `draft` rather
+  // than everything that is not `open`. `whyClosed` has a branch for a closed
+  // request and the list has an "include closed" filter, so a cadet who looks
+  // for one is meant to find it.
+  const proxy = detachment();
+  unissued(proxy, 'shut', { status: 'closed' });
+  const bundle = proxy.post({ action: 'bundle', idToken: as('cadet') }).bundle;
+  if (!bundle.requests.map((r) => r.id).includes('req_shut')) {
+    throw new Error('a closed request was filtered out, so the cadet cannot be told why');
+  }
+});
+
+check('the unopened refusal reads as a whole thought, like the deadline one', () => {
+  // The check the 1.5.0 plan found had been applied to one refusal and not its
+  // mirror. Same shape as the deadline test above, deliberately.
+  const proxy = detachment();
+  proxy.root.put(['requests'], 'req_notyet.json', {
+    id: 'req_notyet', formId: 'form_1', status: 'open', asClass: 'AS200', space: 'shared',
+    assignedUsernames: [], opensAt: inDays(7),
+  });
+  const message = proxy.post({
+    action: 'submit', idToken: as('cadet'), requestId: 'req_notyet', answers: {},
+  }).error;
+  if (!/\.$/.test(message)) throw new Error(`does not end in a full stop: ${message}`);
+  if (message.split('.').filter((part) => part.trim()).length < 2) {
+    throw new Error(`states the refusal but not what to do instead: ${message}`);
+  }
+  if (/\b1\.[0-9]|version|update|upgrade/i.test(message)) {
+    throw new Error(`names a version, and this string outlives the release: ${message}`);
+  }
 });
 
 /* ------------------------------------------------------------------ *

@@ -224,6 +224,112 @@ await step('re-open the issued request', async () => {
   await page.waitForTimeout(1200);
 });
 
+/* ---------------- a refused request save must not orphan a form ----------------
+ *
+ * `save()` writes the form first, because the request has to name it. If the
+ * request write is then refused, the form is already on disk — and before
+ * 1.5.0 the retry minted a *second* form id, because `toFormRecord()` reads
+ * `draft.formId || makeId('form')` and nothing ever set `draft.formId` from the
+ * save that had just succeeded.
+ *
+ * Found in the field, not here: staging, 29 Dec 2026, one `saveRequest` with
+ * `ok: true, accepted: false` and a catalogue that gained two forms against one
+ * request.
+ *
+ * The refusal is injected rather than provoked, because the `local` backend has
+ * no validation that refuses a write — only an optimistic-concurrency conflict,
+ * which takes a different branch (`resolveConflict`, a dialog). `idb` is a plain
+ * object literal, so its methods are writable and every module that imported it
+ * shares the one reference. Patching `put` for the `requests/` prefix therefore
+ * reproduces exactly the shape the server produced: form written, request
+ * refused, draft intact.
+ */
+
+/** Forms that no request names. Not zero at rest — a saved form with no request
+ *  yet is exactly what "Start from -> Previous" reuses — so only the delta means
+ *  anything. */
+const countOrphans = () => page.evaluate(async () => {
+  const d = await import('/js/data-source.js');
+  const c = await d.loadCatalog();
+  const used = new Set((c.requests || []).map((r) => r.formId));
+  return {
+    forms: (c.forms || []).length,
+    orphans: (c.forms || []).filter((f) => !f.isTemplate && !used.has(f.id)).length,
+  };
+});
+
+let before = { forms: 0, orphans: 0 };
+await step('start a second request, from blank', async () => {
+  before = await countOrphans();
+  await page.goto(`${BASE}#/instructor/create/new`, { waitUntil: 'networkidle' });
+  await page.waitForSelector('.page-title', { timeout: 10000 });
+  await page.fill('input[type=text]', 'Orphan check');
+  // A blank draft arrives with three empty questions already in it and
+  // FORM_RULES.minQuestions is 3, so every box has to be filled or `validate()`
+  // refuses the save before any write happens — which looks identical to the
+  // injected refusal and would make this suite lie.
+  const boxes = await page.$$('[data-question-input]');
+  if (boxes.length < 3) throw new Error(`expected the blank draft's three questions, got ${boxes.length}`);
+  for (let i = 0; i < boxes.length; i++) await boxes[i].fill(`Orphan question ${i + 1}`);
+});
+
+await step('the request write is refused, and one form is written', async () => {
+  await page.evaluate(async () => {
+    const { idb } = await import('/js/storage/idb.js');
+    window.__realPut = idb.put;
+    idb.put = (store, value, key) => {
+      if (value && typeof value.path === 'string' && value.path.startsWith('requests/')) {
+        return Promise.reject(new Error('injected: the request write is refused'));
+      }
+      return window.__realPut(store, value, key);
+    };
+  });
+  await page.click('button:has-text("Save draft")');
+  await page.waitForTimeout(1500);
+
+  const after = await page.evaluate(async () => {
+    const d = await import('/js/data-source.js');
+    const c = await d.loadCatalog();
+    return { forms: (c.forms || []).length, named: (c.requests || [])
+      .filter((r) => r.eventName === 'Orphan check').length };
+  });
+  if (after.named !== 0) throw new Error('the request was stored despite the refusal');
+  if (after.forms !== before.forms + 1) {
+    throw new Error(`expected one new form, got ${after.forms - before.forms}`);
+  }
+});
+
+await step('the retry reuses that form instead of orphaning it', async () => {
+  await page.evaluate(async () => {
+    const { idb } = await import('/js/storage/idb.js');
+    idb.put = window.__realPut;
+  });
+  await page.click('button:has-text("Save draft")');
+  await page.waitForTimeout(1500);
+
+  const stored = await page.evaluate(async () => {
+    const d = await import('/js/data-source.js');
+    const mine = ((await d.loadCatalog()).requests || [])
+      .filter((r) => r.eventName === 'Orphan check');
+    return mine.length;
+  });
+  if (stored !== 1) throw new Error(`expected the retry to store one request, got ${stored}`);
+
+  const after = await countOrphans();
+  // The assertion that carries the bug: ONE new form across both attempts, not
+  // two. Without `draft.formId = form.id` the retry mints a second id and this
+  // reads +2.
+  if (after.forms !== before.forms + 1) {
+    throw new Error(`the retry orphaned a form: ${after.forms - before.forms} new forms for one request`);
+  }
+  // The same fact from the other side, and the one that would catch a future
+  // change that keeps the count right by writing the request against the wrong
+  // form: no form is left unreferenced that was not unreferenced to begin with.
+  if (after.orphans !== before.orphans) {
+    throw new Error(`orphan forms went ${before.orphans} -> ${after.orphans}`);
+  }
+});
+
 await browser.close();
 console.log('\n' + (errors.length
   ? `${errors.length} problem(s):`

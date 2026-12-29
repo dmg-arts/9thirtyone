@@ -828,6 +828,29 @@ async function drawCreator(root, params, panel) {
 
     try {
       const form = await saveForm(toFormRecord(), { expectRev: draft.formRev });
+      /*
+       * Remember *which* form was written, not just its revision.
+       *
+       * The form is saved before the request, so a refused request save leaves
+       * the form already on disk. Until 1.5.0 only `formRev` was kept, and
+       * `toFormRecord()` reads `draft.formId || makeId('form')` — so the retry
+       * minted a second form id and wrote a second file, leaving the first
+       * orphaned with nothing pointing at it. Observed on staging on 29 Dec
+       * 2026: one `saveRequest` refused, and the catalogue gained two forms
+       * against one request.
+       *
+       * It also fixes a quieter half of the same bug. `formRev` was already
+       * being carried forward, so the retry sent form A's revision as
+       * `expectRev` for a brand-new form B — an optimistic-concurrency check
+       * against a file that did not exist. Keeping the id makes that check
+       * describe the record it is actually guarding.
+       *
+       * This bounds the damage to one form per creation attempt. It does not
+       * remove the orphan a single abandoned attempt leaves behind: the form is
+       * written first because the request has to name it, and reversing that
+       * would hand a cadet a request whose form is missing, which is worse.
+       */
+      draft.formId = form.id;
       draft.formRev = form.rev;
       const request = await saveRequest({
         id: draft.requestId || makeId('req'),

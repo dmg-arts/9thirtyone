@@ -738,6 +738,8 @@ js/
   diagnostics.js        the technical report a detachment sends back; carries no
                         roster, no feedback and no time finer than a month
   failures.js           counts what has gone wrong, by category, never by event
+  drafts.js             a cadet's unsent answers, kept on their own device so a
+                        failed submit does not destroy them; never sent anywhere
   audit.js              the activity log, append-only from the app's side
   audience.js           who a feedback request is addressed to; the client's single
                         copy of the rule the proxy enforces

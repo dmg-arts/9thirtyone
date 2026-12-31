@@ -31,6 +31,7 @@ import {
 import { renderLogin } from './sign-in.js';
 import { navigate } from '../router.js';
 import { renderForm, collectAnswers, showMissing, cssEscape } from '../forms.js';
+import { readDraft, saveDraft, clearDraft } from '../drafts.js';
 
 /* ------------------------------------------------------------------ *
  * Sign in
@@ -250,6 +251,9 @@ async function drawFill(root, params, session) {
   }
 
   if (alreadySubmitted) {
+    // A draft for a request this cadet has already answered is dead weight, and
+    // would otherwise sit on the device until it aged out.
+    clearDraft(request.id, session.username);
     remount(container,
       notice('ok', 'You have already submitted this feedback',
         el('p', {}, 'Only one response per person is kept. Talk to your instructor if you '
@@ -258,9 +262,18 @@ async function drawFill(root, params, session) {
     return;
   }
 
+  // What this cadet had typed last time, if anything. `renderForm` takes the
+  // same shape `collectAnswers` produces, so the round trip is exact rather
+  // than a second mapping that could drift from it.
+  const restored = readDraft(request.id, session.username);
+
   const formHost = el('div', {});
-  mount(formHost, renderForm(form, { namespace: `req-${request.id}` }));
+  mount(formHost, renderForm(form, { values: restored || {}, namespace: `req-${request.id}` }));
+  // After the render, not before: the word counters read the restored text on
+  // the `update()` they each run at wiring time, so a restored long answer
+  // arrives with its count already correct.
   wireWordLimits(formHost, form);
+  wireDraftSaving(formHost, form, request.id, session.username);
 
   const submitBtn = el('button', { type: 'button', class: 'btn btn--primary btn--lg', onclick: submit },
     icon('send'), 'Submit feedback');
@@ -285,6 +298,10 @@ async function drawFill(root, params, session) {
       : notice('warn', 'Your name is attached to this feedback',
         el('p', {}, `You are signed in as ${session.email || session.username}, and your name is stored with your `
           + 'answers so instructors can follow up.')),
+
+    restored && notice('info', 'We kept what you had typed',
+      el('p', {}, 'Your answers were saved on this device and are filled in below. '
+        + 'Nothing has been sent yet — press Submit when you are ready.')),
 
     el('section', { class: 'card' }, formHost),
     el('div', { class: 'row row--end' }, submitBtn));
@@ -318,6 +335,7 @@ async function drawFill(root, params, session) {
     // authoritative answer, under a lock, and will refuse a duplicate itself.
     if (!usingProxy() && await db.hasSubmitted(request.id, session.username)) {
       restore();
+      clearDraft(request.id, session.username);
       toast('You have already submitted this feedback.', 'warn', 6000);
       return navigate('/student');
     }
@@ -358,6 +376,7 @@ async function drawFill(root, params, session) {
         // The proxy writes the receipt too, under the same lock that enforces
         // one submission per cadet — so there is nothing to write here.
         invalidateStudentData();
+        clearDraft(request.id, session.username);
         return renderThanks(root, request, false);
       } catch (err) {
         restore();
@@ -385,6 +404,10 @@ async function drawFill(root, params, session) {
       });
       await db.addReceipt(request.id, session.username);
       invalidateStudentData();
+      // Cleared only once the answers are somewhere else. A queued write counts:
+      // `runWrite` owns it from here and replays it, so the draft would be a
+      // second copy of a submission already in hand.
+      clearDraft(request.id, session.username);
       return renderThanks(root, request, saved.queued);
     } catch (err) {
       restore();
@@ -431,6 +454,30 @@ function wireWordLimits(host, form) {
       textarea.after(counter);
     }
   }
+}
+
+/*
+ * Records the answers as they are given.
+ *
+ * Delegated from the form host rather than wired per control: the listeners die
+ * with the node on the next render, there is nothing to tear down, and a
+ * question added by a later edit is covered without re-wiring.
+ *
+ * `change` saves at once because radios and checkboxes are discrete — a cadet
+ * who picks a rating and closes the tab has made a decision worth keeping.
+ * Typing is debounced, so the cost of a long written answer is one write per
+ * pause rather than one per keystroke. The trade is that the last few hundred
+ * milliseconds of typing can be lost if the tab dies mid-word, which is a far
+ * smaller loss than the one this exists to prevent.
+ */
+function wireDraftSaving(host, form, requestId, username) {
+  let timer = null;
+  const flush = () => saveDraft(requestId, username, collectAnswers(form, host).values);
+  host.addEventListener('change', flush);
+  host.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(flush, 400);
+  });
 }
 
 /** First text answer past its limit, or null. */

@@ -83,6 +83,10 @@ export const LS = {
   /* How often each kind of failure has happened, by category. Counts and months
      only — see failures.js for why it is not a log of events. */
   failures: 'nine31.failures.v1',
+  /* A cadet's unsent answers, so a failed submit or an expired session does not
+     destroy them. Device-local and never sent — see drafts.js for why it is
+     scoped to one cadet and why it outlives a sign-out. */
+  drafts: 'nine31.drafts.v1',
 };
 
 /**

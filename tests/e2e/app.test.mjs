@@ -483,6 +483,82 @@ await step('students choose words, never numbers', async () => {
 });
 if (shots) await page.screenshot({ path: `${shots}/m2-form.png`, fullPage: true });
 
+/* ---------- client item 2: a half-answered form survives a reload ---------- */
+
+/*
+ * The gap 1.4.1 left, and the one the owner hit on staging on 23 Dec 2026:
+ * answers lived only in the DOM, so a failed submit or an expired session took
+ * them with it — and reloading, which is how a cadet gets a working sign-in
+ * back, was itself what destroyed them.
+ *
+ * Driven through a real reload rather than by calling the module: the round
+ * trip under test is `collectAnswers` -> localStorage -> `renderForm({values})`,
+ * and only a reload exercises the restoring half the way a cadet meets it.
+ */
+await step('a half-answered form is kept across a reload', async () => {
+  await page.evaluate(() => {
+    // One rating and one written answer: the two control kinds restore by
+    // different mechanisms (`checked` against a number, `node.value`), so one
+    // of each is the minimum that proves both.
+    document.querySelector('.q[data-qtype=scale] input[type=radio]:nth-of-type(1)');
+    const scale = document.querySelector('.q[data-qtype=scale]');
+    scale.querySelectorAll('input[type=radio]')[3].click();
+    const text = document.querySelector('.q[data-qtype=text] textarea');
+    text.value = 'Half an answer, interrupted.';
+    text.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  // Past the 400ms typing debounce. The rating is saved on `change` at once,
+  // the text on the pause.
+  await page.waitForTimeout(700);
+
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForSelector('.q[data-qtype=text] textarea', { timeout: 10000 });
+
+  const back = await page.evaluate(() => ({
+    rating: document.querySelector('.q[data-qtype=scale] input[type=radio]:checked')?.value || null,
+    text: document.querySelector('.q[data-qtype=text] textarea').value,
+    told: /kept what you had typed/i.test(document.querySelector('#view').textContent),
+    counted: document.querySelector('.wordcount')?.textContent || '',
+  }));
+  if (back.rating !== '4') throw new Error(`the rating came back as ${back.rating}`);
+  if (back.text !== 'Half an answer, interrupted.') {
+    throw new Error(`the written answer came back as "${back.text}"`);
+  }
+  // Silent restoration is its own fault: a cadet seeing answers they do not
+  // remember giving has no way to tell their own draft from someone else's.
+  if (!back.told) throw new Error('answers were restored without saying so');
+  // The counter wires itself after the render, so a restored answer must arrive
+  // with its count already right rather than reading 0 until the next keystroke.
+  if (!/^4 \//.test(back.counted)) throw new Error(`word count reads "${back.counted}"`);
+});
+
+await step('a draft belonging to another cadet is never shown or kept', async () => {
+  const seen = await page.evaluate(() => {
+    const KEY = 'nine31.drafts.v1';
+    const rows = JSON.parse(localStorage.getItem(KEY) || '[]');
+    const requestId = rows[0]?.r || 'req_unknown';
+    // A draft from somebody else on the same device, as a shared detachment
+    // laptop would have.
+    rows.push({ u: 'someone.else', r: requestId, at: new Date().toISOString(),
+      values: { [Object.keys(rows[0]?.values || { x: 1 })[0]]: 'NOT MINE' } });
+    localStorage.setItem(KEY, JSON.stringify(rows));
+    return rows.length;
+  });
+  if (seen < 2) throw new Error('could not plant a second cadet\'s draft');
+
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForSelector('.q[data-qtype=text] textarea', { timeout: 10000 });
+
+  const after = await page.evaluate(() => ({
+    onScreen: document.querySelector('#view').textContent.includes('NOT MINE'),
+    owners: JSON.parse(localStorage.getItem('nine31.drafts.v1') || '[]').map((r) => r.u),
+  }));
+  if (after.onScreen) throw new Error("another cadet's answer was rendered into this form");
+  if (after.owners.includes('someone.else')) {
+    throw new Error(`a foreign draft survived on the device: ${JSON.stringify(after.owners)}`);
+  }
+});
+
 await step('student submits and is receipted', async () => {
   await page.evaluate(() => {
     for (const q of document.querySelectorAll('.q[data-qtype=scale]')) {
@@ -498,6 +574,13 @@ await step('student submits and is receipted', async () => {
   await page.waitForSelector('dialog.modal', { timeout: 8000 });
   await page.click('dialog .btn--primary');
   await page.waitForSelector('.empty__title:has-text("Feedback submitted")', { timeout: 10000 });
+
+  // The answers are somewhere else now, so the copy on the device has to go —
+  // otherwise a cadet's submitted feedback sits in their browser for a
+  // fortnight for no reason anybody could defend.
+  const left = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem('nine31.drafts.v1') || '[]').length);
+  if (left !== 0) throw new Error(`${left} draft(s) survived a successful submission`);
 });
 
 await step('once answered, the editor offers Close and withdraws Delete', async () => {

@@ -54,11 +54,59 @@ export async function queueState() {
  * behind a pending badge forever.
  */
 export function isTransient(err) {
+  // `postJson` in `storage/proxy.js` already decided this, and it decided it
+  // from the thing itself rather than from prose: an `AbortError`, a `TypeError`
+  // that never reached anybody, a 5xx, a refused lock. Honour that first.
+  //
+  // Not honouring it was a real gap. A submission that timed out while the
+  // device was online carried the message "The submission service did not
+  // answer in time", which matches none of the words below, so the regex said
+  // "permanent" about the single most obviously retryable failure there is.
+  if (err?.transient === true) return true;
   if (!navigator.onLine) return true;
   const message = String(err?.message || '');
   if (err instanceof TypeError && /fetch|network/i.test(message)) return true;
   return /network|failed to fetch|load failed|timeout|temporarily|rate limit|backend error|503|502|504|429/i
     .test(message);
+}
+
+/* ------------------------------------------------------------------ *
+ * queued submissions
+ *
+ * A proxy-mode submission is an action, not a document write, so it cannot go
+ * down `runWrite`'s path: there is no `writeDoc` to replay it with and no
+ * document for the overlay to serve to a reader. It gets its own kind.
+ *
+ * **The replayer is injected rather than imported.** Replaying needs the proxy
+ * URL and a live ID token, which live in `state.js` and `auth.js`; importing
+ * either from here would close a cycle through `storage/index.js`. `app.js`
+ * sits above all of them and wires it at start-up.
+ * ------------------------------------------------------------------ */
+
+let replaySubmit = null;
+
+/** @param {(data: object) => Promise<any>} fn */
+export function setSubmitReplayer(fn) { replaySubmit = fn; }
+
+/** requestId by queue path, so the cadet's own list can show what is waiting. */
+const submits = new Map();
+
+/**
+ * Request ids this cadet has a submission queued for.
+ *
+ * Scoped to one username deliberately. The set feeds "you have already
+ * submitted this", and on a shared detachment laptop answering that question
+ * from another cadet's queued work would lock a cadet out of a form they have
+ * not answered.
+ */
+export function pendingSubmits(username) {
+  const target = String(username || '').trim().toLowerCase();
+  if (!target) return new Set();
+  const out = new Set();
+  for (const [, row] of submits) {
+    if (String(row.username || '').toLowerCase() === target) out.add(row.requestId);
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ *
@@ -105,9 +153,14 @@ const deleted = new Set();
 export async function primeOverlay() {
   overlay.clear();
   deleted.clear();
+  submits.clear();
   for (const item of await allItems()) {
     if (item.kind === 'write') overlay.set(item.path, item.data);
     else if (item.kind === 'delete') { overlay.delete(item.path); deleted.add(item.path); }
+    // A queued submission is not a document, so it contributes nothing to the
+    // overlay — there is no receipt to serve a reader until the proxy writes
+    // one. It is tracked separately so the cadet's list can still say so.
+    else if (item.kind === 'submit') submits.set(item.path, item.data || {});
   }
   await announce();
 }
@@ -156,6 +209,43 @@ export async function runWrite(kind, path, data, attempt) {
 }
 
 /**
+ * Attempts a proxy submission; queues it when the failure looks like connectivity.
+ *
+ * Keyed on the receipt path the proxy will eventually write, which makes a
+ * second attempt at the same form replace the first rather than stack behind
+ * it. The cadet cannot produce two genuinely different submissions to one
+ * request — the server keeps one per person — so the newest answers are the
+ * ones to keep.
+ *
+ * @param {string} path  the receipt path this submission will produce
+ * @param {object} data  `{requestId, formId, answers, schemaVersion, username}`
+ * @param {() => Promise<any>} attempt
+ * @returns {Promise<{queued: boolean, data: any}>}
+ */
+export async function runSubmit(path, data, attempt) {
+  try {
+    const result = await attempt();
+    await forget(path);
+    return { queued: false, data: result ?? data };
+  } catch (err) {
+    if (!isTransient(err)) throw err;
+    await forget(path);
+    await enqueue({ kind: 'submit', path, data });
+    submits.set(path, data);
+    await announce();
+    return { queued: true, data };
+  }
+}
+
+/** Drops any queued submission for one receipt path. */
+async function forget(path) {
+  submits.delete(path);
+  for (const item of await allItems()) {
+    if (item.kind === 'submit' && item.path === path) await idb.delete(STORE, item.id);
+  }
+}
+
+/**
  * Replays queued writes oldest-first. Stops at the first still-failing item so
  * ordering holds. Returns a summary for the UI.
  */
@@ -165,15 +255,22 @@ export async function drain(adapter) {
   await announce();
 
   let sent = 0;
+  let dropped = 0;
   let lastError = null;
   try {
     for (const item of await allItems()) {
+      // Nothing can replay a submission yet — `app.js` wires the replayer at
+      // start-up, and a drain can race it. Leave the item alone and stop:
+      // dropping it here would discard a cadet's feedback over a load order.
+      if (item.kind === 'submit' && !replaySubmit) break;
       try {
         if (item.kind === 'write') await adapter.writeDoc(item.path, item.data);
+        else if (item.kind === 'submit') await replaySubmit(item.data);
         else await adapter.deleteDoc(item.path);
         await idb.delete(STORE, item.id);
         overlay.delete(item.path);
         deleted.delete(item.path);
+        submits.delete(item.path);
         sent++;
       } catch (err) {
         lastError = err;
@@ -192,6 +289,8 @@ export async function drain(adapter) {
         await idb.delete(STORE, item.id);
         overlay.delete(item.path);
         deleted.delete(item.path);
+        submits.delete(item.path);
+        dropped++;
       }
     }
   } finally {
@@ -200,6 +299,10 @@ export async function drain(adapter) {
   }
 
   const remaining = (await allItems()).length;
-  return { sent, remaining, error: lastError };
+  // `dropped` is reported separately because the caller has to *say* something
+  // about it. A discarded queued write used to leave no trace in the UI at all;
+  // for a submission that means a cadet's feedback is gone and the app looked
+  // like it had sent it.
+  return { sent, dropped, remaining, error: lastError };
 }
 

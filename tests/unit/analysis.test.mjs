@@ -10,7 +10,9 @@
 
 import { describe, consensus, describeConsensus, findClusters, findOutliers,
          findRespondentOutliers, compareSegments, histogram, mode } from '../../js/analysis/stats.js';
-import { scoreSentiment, summariseSentiment, wordFrequencies, screenText, tokenize, normalizeWord } from '../../js/analysis/text.js';
+import { scoreSentiment, summariseSentiment, wordFrequencies, screenText, tokenize, normalizeWord,
+         flagsForTexts, FLAGS_VERSION } from '../../js/analysis/text.js';
+import { readFileSync } from 'node:fs';
 
 let fails = 0;
 const t = (name, fn) => { try { fn(); console.log('  ok   ' + name); }
@@ -166,6 +168,96 @@ t('a match carries readable context', () => {
 t('repeats collapse to one entry per category', () => {
   const r = screenText('hazing hazing hazing');
   eq(r.length, 1); eq(r[0].matches.length, 1);
+});
+
+console.log('\n--- submit-time screening (stage 4) ---');
+
+/**
+ * The trap the whole feature turns on.
+ *
+ * Absence of `flags` on a stored record means "written before screening existed
+ * — screen the body the old way". So a clean response must store an *empty
+ * object*, not nothing. If clean and unknown are indistinguishable, a lazy
+ * reader skips exactly the historical records a disclosure is most likely to
+ * sit in, and there is no safe backfill that can repair it afterwards.
+ */
+t('a clean response is screened-and-clean, never absent', () => {
+  const flags = flagsForTexts(['the instructor was well prepared and fair']);
+  ok(flags && typeof flags === 'object', 'a clean response produced no flags object at all');
+  eq(flags, { v: FLAGS_VERSION, categories: [], answers: 0 });
+});
+
+t('no answers at all still screens to clean rather than to nothing', () => {
+  // A form of nothing but scale questions. It has been screened; it is clean.
+  eq(flagsForTexts([]), { v: FLAGS_VERSION, categories: [], answers: 0 });
+});
+
+t('a disclosure carries its category', () => {
+  const flags = flagsForTexts(['we were humiliated and belittled at every formation']);
+  ok(flags.categories.includes('hazing'), `expected hazing, got ${JSON.stringify(flags.categories)}`);
+  eq(flags.answers, 1);
+});
+
+t('answers counts answers that matched, not matches', () => {
+  // One box saying it three times is one answer to read, and one concern.
+  eq(flagsForTexts(['hazing hazing hazing']).answers, 1);
+  eq(flagsForTexts(['we were humiliated', 'and belittled']).answers, 2);
+});
+
+/**
+ * The privacy invariant, asserted against the words themselves rather than
+ * against the shape. What leaves the device is a label and a number.
+ */
+t('the screening result carries no text, no excerpt and no matched term', () => {
+  const secret = 'Cadet Vasquez humiliated and belittled me after drill';
+  const flags = flagsForTexts([secret]);
+  const serialized = JSON.stringify(flags);
+  for (const word of ['Vasquez', 'humiliated', 'belittled', 'drill', 'Cadet']) {
+    ok(!new RegExp(word, 'i').test(serialized),
+      `"${word}" survived into the stored flags: ${serialized}`);
+  }
+  eq(Object.keys(flags).sort(), ['answers', 'categories', 'v']);
+  ok(flags.categories.every((c) => typeof c === 'string' && /^[a-z0-9_-]+$/i.test(c)),
+    `a category id is not a plain id: ${JSON.stringify(flags.categories)}`);
+});
+
+t('two devices screening the same answers store the same bytes', () => {
+  // Category order is sorted rather than lexicon order, so a stored record is
+  // diffable and a reordered lexicon does not rewrite every response.
+  const a = flagsForTexts(['humiliated', 'he threatened to hit me']);
+  const b = flagsForTexts(['he threatened to hit me', 'humiliated']);
+  eq(JSON.stringify(a), JSON.stringify(b), 'order of answers changed the stored bytes:');
+});
+
+/* ---------- the contracts nothing else would catch ---------- */
+
+const CODE = readFileSync(new URL('../../tools/proxy/Code.gs', import.meta.url), 'utf8');
+const VIEW = readFileSync(new URL('../../js/views/student.js', import.meta.url), 'utf8');
+const CLIENT = readFileSync(new URL('../../js/storage/proxy.js', import.meta.url), 'utf8');
+
+t('the client actually sends the screening result', () => {
+  // The server half shipped first and was dropping `flags` silently, because
+  // `buildResponse` builds from a named whitelist. The mirror of that failure
+  // is a client that screens and never sends, which errors nowhere either.
+  const send = CLIENT.slice(CLIENT.indexOf("action: 'submit'"));
+  ok(/\bflags,/.test(send.slice(0, send.indexOf('});'))),
+    'the submit payload does not carry flags — screening would be dead code');
+  ok(/flagsForTexts\(/.test(VIEW), 'the student view never screens anything');
+});
+
+t('the fields the client sends are the fields the script keeps', () => {
+  const keep = CODE.slice(CODE.indexOf('function sanitizeFlags'));
+  const returned = keep.slice(0, keep.indexOf('\n}'));
+  for (const field of ['v', 'categories', 'answers']) {
+    ok(new RegExp(`${field}\\s*:`).test(returned),
+      `the script's sanitizeFlags does not return ${field}, which the client stores`);
+  }
+});
+
+t('the script assigns flags conditionally, so absence keeps its meaning', () => {
+  ok(/if \(flags\) record\.flags = flags;/.test(CODE),
+    'flags is no longer assigned conditionally — a clean and an unscreened record would '
+    + 'become indistinguishable on the wire');
 });
 
 console.log(fails ? `\n${fails} failure(s)` : '\nAll unit checks passed.');

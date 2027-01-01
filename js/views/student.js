@@ -18,11 +18,11 @@ import {
   fmtDate, fmtRelative, pluralize, confirmDialog, nowIso, makeId,
   mount, remount } from '../util.js';
 import {
-  APP, SEMESTERS, AS_CLASSES, FORM_RULES, ROLES, countWords,
+  APP, SEMESTERS, AS_CLASSES, FORM_RULES, ROLES, countWords, INDEXES,
   schoolYears, currentSchoolYear, currentSemester,
 } from '../config.js';
 import { studentPrefs, settings, connection } from '../state.js';
-import { db } from '../storage/index.js';
+import { db, runSubmit, pendingSubmits } from '../storage/index.js';
 import { signOut, currentUser, currentIdToken } from '../auth.js';
 import { submitViaProxy } from '../storage/proxy.js';
 import {
@@ -30,7 +30,8 @@ import {
 } from '../data-source.js';
 import { renderLogin } from './sign-in.js';
 import { navigate } from '../router.js';
-import { renderForm, collectAnswers, showMissing, cssEscape } from '../forms.js';
+import { renderForm, collectAnswers, showMissing, cssEscape, formItems } from '../forms.js';
+import { flagsForTexts } from '../analysis/text.js';
 import { readDraft, saveDraft, clearDraft } from '../drafts.js';
 
 /* ------------------------------------------------------------------ *
@@ -87,6 +88,11 @@ async function drawList(root, session) {
     const data = await loadAssignments(session);
     requests = data.requests;
     for (const id of data.submitted) submitted.add(id);
+    // A submission waiting on a connection counts as submitted here. In proxy
+    // mode `data.submitted` is the server's answer and the server has not heard
+    // yet, so without this the form stays open, the cadet reopens it, item 2
+    // hands their answers back, and they submit a second time.
+    for (const id of pendingSubmits(session.username)) submitted.add(id);
   } catch (err) {
     remount(results, notice('danger', 'Could not load feedback', el('p', {}, err.message)));
     return;
@@ -236,7 +242,8 @@ async function drawFill(root, params, session) {
     if (!request) throw new Error('That feedback form no longer exists.');
     form = loaded.form;
     if (!form) throw new Error('The questions for this form are missing.');
-    alreadySubmitted = loaded.submitted;
+    alreadySubmitted = loaded.submitted
+      || pendingSubmits(session.username).has(request.id);
   } catch (err) {
     remount(container,
       notice('danger', 'Could not open this form', el('p', {}, err.message)), backLink());
@@ -254,10 +261,18 @@ async function drawFill(root, params, session) {
     // A draft for a request this cadet has already answered is dead weight, and
     // would otherwise sit on the device until it aged out.
     clearDraft(request.id, session.username);
+    // Filed and waiting-to-send are both "do not answer this again", but they
+    // are not the same fact and a cadet wondering whether their feedback got
+    // through deserves the one that is true.
+    const waiting = pendingSubmits(session.username).has(request.id);
     remount(container,
-      notice('ok', 'You have already submitted this feedback',
-        el('p', {}, 'Only one response per person is kept. Talk to your instructor if you '
-          + 'need it reopened.')),
+      waiting
+        ? notice('info', 'Your answers are saved and waiting to send',
+          el('p', {}, 'This device has your response and will send it automatically as soon as '
+            + 'you are back online. There is nothing to redo.'))
+        : notice('ok', 'You have already submitted this feedback',
+          el('p', {}, 'Only one response per person is kept. Talk to your instructor if you '
+            + 'need it reopened.')),
       backLink());
     return;
   }
@@ -358,6 +373,24 @@ async function drawFill(root, params, session) {
       'You cannot edit it afterwards, and you can only submit once.', { confirmLabel: 'Submit' });
     if (!confirmed) { restore(); return undefined; }
 
+    /**
+     * Screened here, on this device, and only the verdict travels.
+     *
+     * Category ids and a count — never the text, never a matched term. The
+     * point is that the thing reading a cadet's words is the cadet's own
+     * browser. See `flagsForTexts` for why a clean response still stores an
+     * object, and why there is no way to repair it later if it does not.
+     *
+     * Deliberately after the confirm: this is work the cadet pays for, and
+     * there is no reason to do it for a submission they then cancel.
+     */
+    const flags = flagsForTexts(
+      formItems(form)
+        .filter((item) => item.type === 'text')
+        .map((item) => values[item.id])
+        .filter((answer) => typeof answer === 'string' && answer.trim()),
+    );
+
     // Where this goes depends on whether the detachment has deployed the
     // submission proxy. Through the proxy, the cadet needs no Drive access at
     // all; without it, they are writing into the folder themselves and can read
@@ -365,24 +398,44 @@ async function drawFill(root, params, session) {
     const proxyUrl = connection.get().proxyUrl;
 
     if (proxyUrl) {
+      // The payload the queue replays, with no ID token in it — see the
+      // replayer in `app.js` for why the token is fetched fresh instead.
+      const queued = {
+        requestId: request.id,
+        formId: form.id,
+        answers: values,
+        schemaVersion: APP.schemaVersion,
+        // Carried on the queued item so a replay stores the same verdict. The
+        // alternative — screening again at replay time — would re-run a lexicon
+        // that may have changed since, and quietly give two cadets who wrote
+        // the same sentence different flags.
+        flags,
+        username: session.username,
+      };
+      let outcome;
       try {
-        await submitViaProxy(proxyUrl, {
-          idToken: currentIdToken(),
-          requestId: request.id,
-          formId: form.id,
-          answers: values,
-          schemaVersion: APP.schemaVersion,
-        });
-        // The proxy writes the receipt too, under the same lock that enforces
-        // one submission per cadet — so there is nothing to write here.
-        invalidateStudentData();
-        clearDraft(request.id, session.username);
-        return renderThanks(root, request, false);
+        outcome = await runSubmit(
+          INDEXES.receiptFor(request.id, session.username),
+          queued,
+          () => submitViaProxy(proxyUrl, { idToken: currentIdToken(), ...queued }),
+        );
       } catch (err) {
+        // A refusal, not a dropped connection: the window closed, the account
+        // was deactivated, this cadet has already answered. `runSubmit` only
+        // queues what `isTransient` accepts, so reaching here means there is
+        // something for the cadet to act on rather than wait out.
         restore();
         toast(`Could not submit: ${err.message}`, 'danger', 9000);
         return undefined;
       }
+      // The proxy writes the receipt too, under the same lock that enforces
+      // one submission per cadet — so there is nothing to write here.
+      invalidateStudentData();
+      // Safe on the queued path as well: `runSubmit` owns the answers from here
+      // and replays them, so the draft would be a second copy of a submission
+      // already in hand. Same reasoning as the direct branch below.
+      clearDraft(request.id, session.username);
+      return renderThanks(root, request, outcome.queued);
     }
 
     try {
@@ -400,6 +453,10 @@ async function drawFill(root, params, session) {
         respondent: request.anonymous ? null
           : { username: account.username, name: account.name, asClass: account.asClass || '' },
         answers: values,
+        // Same verdict, same shape, whichever mode this detachment runs. A
+        // direct-mode record without it would read to a later lazy reader as
+        // though it predated screening.
+        flags,
         submittedAt: nowIso(),
       });
       await db.addReceipt(request.id, session.username);
@@ -501,8 +558,12 @@ function renderThanks(root, request, queued) {
       icon(queued ? 'clock' : 'checkCircle', { cls: 'empty__icon' }),
       el('div', { class: 'empty__title' }, queued ? 'Saved — waiting for a connection' : 'Feedback submitted'),
       el('p', {}, queued
-        ? 'You are offline, so your answers are saved on this device and will be sent automatically '
-          + 'as soon as you are back online. You can close the app.'
+        // Deliberately not "you are offline". In proxy mode this also covers a
+        // round trip that timed out or was refused for a busy lock while the
+        // device was online, and telling someone they have no connection while
+        // they are plainly using one reads as the app being confused.
+        ? 'Your answers are saved on this device and will be sent automatically as soon as the '
+          + 'connection allows. There is nothing to redo, and you can close the app.'
         : `Thank you — your response to "${request.title}" was saved.`),
       el('div', { class: 'row', style: { justifyContent: 'center', marginTop: 'var(--sp-5)' } },
         el('button', { type: 'button', class: 'btn btn--primary', onclick: () => navigate('/student') },

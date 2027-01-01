@@ -183,6 +183,18 @@ function transient(err) {
 const BUSY = /server is busy/i;
 const BUSY_RETRY_MS = 1200;
 
+/**
+ * The server's refusal of a second submission, matched on prose for the same
+ * reason `BUSY` is: `fail()` emits `{ok: false, error}` and no code.
+ *
+ * Pinned to `Code.gs:638`, which is the only place that sentence is produced.
+ * If the proxy ever grows a machine-readable reason this and `BUSY` are the two
+ * that should use it first, because both carry real consequences when a
+ * reworded message stops matching — this one tells a cadet their filed feedback
+ * failed.
+ */
+const DUPLICATE = /already submitted/i;
+
 async function postJson(url, payload, { timeoutMs = TIMEOUT_MS } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -545,7 +557,11 @@ export async function recordAuditViaProxy(url, idToken, entry) {
  *
  * @throws with a message written for the cadet reading it.
  */
-export async function submitViaProxy(url, { idToken, requestId, formId, answers, schemaVersion }) {
+export async function submitViaProxy(
+  url,
+  { idToken, requestId, formId, answers, schemaVersion, flags },
+  { replay = false } = {},
+) {
   if (!idToken) {
     throw new Error('Your sign-in has expired. Sign in again and resubmit.');
   }
@@ -557,6 +573,11 @@ export async function submitViaProxy(url, { idToken, requestId, formId, answers,
     formId,
     answers,
     schemaVersion,
+    // The submit-time screening result: category ids and a count, never text.
+    // `sanitizeFlags` in `Code.gs` stores it verbatim and refuses to interpret
+    // it; `buildResponse` assigns it conditionally, so an omitted `flags` keeps
+    // meaning "written before screening existed".
+    flags,
   });
 
   let result = await send();
@@ -588,6 +609,26 @@ export async function submitViaProxy(url, { idToken, requestId, formId, answers,
       setTimeout(resolve, BUSY_RETRY_MS + Math.random() * BUSY_RETRY_MS);
     });
     result = await send();
+  }
+
+  /**
+   * On a replay — and only on a replay — "you have already submitted this" is
+   * success.
+   *
+   * This is the rule that licenses queueing a submission at all. A queued
+   * attempt may have reached the server and had its answer lost on the way
+   * back; replaying it then returns the duplicate refusal, and reporting that
+   * as a failure tells a cadet to redo work that is already filed. The data is
+   * safe either way — the server dedupes under the lock, with `hasReceipt` as
+   * the guard — so the only thing at stake is which of two true things the
+   * cadet is told.
+   *
+   * Scoped to replays because a *first* attempt that is refused this way is a
+   * genuine answer the cadet should see: they really did already submit, from
+   * this device or another, and the form should close rather than thank them.
+   */
+  if (replay && result && result.ok !== true && DUPLICATE.test(result.error || '')) {
+    return { id: null, submittedAt: null, duplicate: true };
   }
 
   if (!result || result.ok !== true) {

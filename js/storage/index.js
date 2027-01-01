@@ -29,10 +29,14 @@ import { connection } from '../state.js';
 import { localAdapter } from './local.js';
 import { folderAdapter } from './folder.js';
 import { driveAdapter, parseFolderId } from './drive.js';
-import { runWrite, pending, isTransient, drain, primeOverlay, queueState, onQueueChange } from './queue.js';
+import {
+  runWrite, pending, isTransient, drain, primeOverlay, queueState, onQueueChange,
+  runSubmit, pendingSubmits, setSubmitReplayer,
+} from './queue.js';
 
 export { parseFolderId };
 export { queueState, onQueueChange, primeOverlay };
+export { runSubmit, pendingSubmits, setSubmitReplayer };
 
 /** Replays anything queued while offline. */
 export async function flushQueue() {

@@ -19,7 +19,11 @@ import { renderInstructor, renderCadre } from './views/instructor.js';
 import { renderFormCreator } from './views/formCreator.js';
 import { renderAdmin } from './views/admin.js';
 import { renderSettings } from './views/settings.js';
-import { primeOverlay, flushQueue, onQueueChange, queueState } from './storage/index.js';
+import {
+  primeOverlay, flushQueue, onQueueChange, queueState, setSubmitReplayer,
+} from './storage/index.js';
+import { currentIdToken } from './auth.js';
+import { submitViaProxy } from './storage/proxy.js';
 
 applySettings();
 
@@ -229,6 +233,47 @@ async function refreshQueuePill(state = null) {
   if (count) count.textContent = draining ? 'sending…' : String(pending);
 }
 
+/**
+ * How a queued proxy submission gets sent.
+ *
+ * Wired here because this is the only module above both `state.js` (the proxy
+ * URL) and `auth.js` (the ID token); `queue.js` importing either would close a
+ * cycle back through `storage/index.js`.
+ *
+ * **The token is deliberately not stored with the queued item.** It expires in
+ * about an hour, so a stored one would usually be dead by the time the device
+ * is back online — and a bearer token for a Google account sitting in IndexedDB
+ * is worth more to anyone who picks the laptop up than the submission it would
+ * send. The live session supplies it at replay time instead.
+ *
+ * Both "no proxy" and "signed out" are marked transient, which keeps the item
+ * queued rather than dropping it. Neither is permanent: a cadet who signs back
+ * in is the ordinary way this resolves, and `docs/RECOVERY.md`'s advice to sign
+ * in again has to leave the feedback intact to be worth giving.
+ */
+setSubmitReplayer(async (data) => {
+  const url = connection.get().proxyUrl;
+  if (!url) {
+    const err = new Error('This device is not connected to a submission service.');
+    err.transient = true;
+    throw err;
+  }
+  const idToken = currentIdToken();
+  if (!idToken) {
+    const err = new Error('Waiting for you to sign in again before sending.');
+    err.transient = true;
+    throw err;
+  }
+  return submitViaProxy(url, {
+    idToken,
+    requestId: data.requestId,
+    formId: data.formId,
+    answers: data.answers,
+    schemaVersion: data.schemaVersion,
+    flags: data.flags,
+  }, { replay: true });
+});
+
 let flushing = false;
 async function sendQueue({ manual = false } = {}) {
   if (flushing) return;
@@ -242,6 +287,12 @@ async function sendQueue({ manual = false } = {}) {
     const result = await flushQueue();
     if (result.sent) toast(`Sent ${result.sent} saved ${result.sent === 1 ? 'change' : 'changes'}.`, 'ok');
     else if (manual) toast('Still no connection — your work is safe on this device.', 'warn', 5000);
+    // Said unconditionally, manual or not. This is the one path in the app that
+    // throws somebody's work away, and it used to do it in silence.
+    if (result.dropped) {
+      toast(`${result.dropped} saved ${result.dropped === 1 ? 'change' : 'changes'} could not be sent `
+        + 'and had to be discarded. Check with your cadre before redoing anything.', 'danger', 12000);
+    }
   } catch (err) {
     if (manual) toast(err.message, 'danger', 6000);
   } finally {

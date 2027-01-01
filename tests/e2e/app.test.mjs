@@ -581,6 +581,33 @@ await step('student submits and is receipted', async () => {
   const left = await page.evaluate(() =>
     JSON.parse(localStorage.getItem('nine31.drafts.v1') || '[]').length);
   if (left !== 0) throw new Error(`${left} draft(s) survived a successful submission`);
+
+  /**
+   * Stage 4, end to end: the record that actually landed carries a screening
+   * verdict, and the answer above is clean, so it must be the *empty* object
+   * rather than no object at all. A record with no `flags` reads as "written
+   * before screening existed" and sends a later reader back to the body.
+   */
+  const stored = await page.evaluate(async () => {
+    const { db } = await import('/js/storage/index.js');
+    const all = await db.listAllResponses();
+    // Found by its own answer rather than by position: nothing orders this list
+    // by time, so "the last one" is an assumption the suite would carry silently.
+    const mine = all.filter((r) => Object.values(r.answers || {})
+      .some((v) => typeof v === 'string' && v.includes('More reps on the drill sequence')));
+    return { count: all.length, found: mine.length, flags: mine[0]?.flags ?? null };
+  });
+  if (!stored.count) throw new Error('no response was stored at all');
+  if (stored.found !== 1) {
+    throw new Error(`expected to find exactly the response just submitted, found ${stored.found}`);
+  }
+  if (stored.flags === null) {
+    throw new Error('the submitted response carries no flags — a clean answer and an unscreened '
+      + 'one are now indistinguishable, and there is no safe backfill');
+  }
+  if (stored.flags.v !== 1 || stored.flags.answers !== 0 || stored.flags.categories.length) {
+    throw new Error(`a clean answer did not screen clean: ${JSON.stringify(stored.flags)}`);
+  }
 });
 
 await step('once answered, the editor offers Close and withdraws Delete', async () => {
@@ -3903,6 +3930,143 @@ await step('the diagnostics file contains nothing that identifies anybody', asyn
       + ` -> ${result.session.effectiveRoles.join(', ')}`);
   }
   console.log(`       diagnostics: ${(result.bytes / 1024).toFixed(1)} KB, nothing identifying`);
+});
+
+/* ---------- item 10: a proxy submission survives a lost connection ---------- */
+
+/**
+ * The defect these cover was found on staging on 23 Dec 2026: two submissions
+ * attempted with the connection down failed in 4 ms and 6 ms with nothing
+ * queued, because `submitViaProxy` never reached `runWrite`. Proxy mode is the
+ * mode every detachment with cadets must run, so "submitting needs a
+ * connection" was the real behaviour in the only mode that matters.
+ *
+ * The failure is shaped as an `AbortError` rather than an offline fetch on
+ * purpose. `postJson` turns that into "The submission service did not answer in
+ * time", which matches **none** of the words in `isTransient`'s regex — so
+ * these steps pass only because `isTransient` now honours the `transient` flag
+ * that `postJson` already set. An offline fetch would have passed through the
+ * old regex on "failed to fetch" and proved nothing about the fix.
+ */
+await step('a proxy submission that cannot reach the server is queued, not lost', async () => {
+  const result = await page.evaluate(async () => {
+    const q = await import('/js/storage/queue.js');
+    const { submitViaProxy } = await import('/js/storage/proxy.js');
+    const realFetch = window.fetch;
+    try {
+      window.fetch = () => Promise.reject(
+        new DOMException('The user aborted a request.', 'AbortError'));
+      const outcome = await q.runSubmit(
+        'receipts/req_q1/cadet.one.json',
+        {
+          requestId: 'req_q1',
+          formId: 'form_q1',
+          answers: { q1: 'kept' },
+          schemaVersion: 4,
+          username: 'cadet.one',
+        },
+        () => submitViaProxy('https://example.invalid/exec', {
+          idToken: 'tok', requestId: 'req_q1', formId: 'form_q1', answers: { q1: 'kept' },
+        }),
+      );
+      return {
+        queued: outcome.queued,
+        pending: (await q.queueState()).pending,
+        mine: [...q.pendingSubmits('cadet.one')],
+        // Scoped per cadet: a shared laptop must not lock someone out of a form
+        // they have not answered.
+        theirs: [...q.pendingSubmits('cadet.two')],
+      };
+    } finally {
+      window.fetch = realFetch;
+    }
+  });
+  if (result.queued !== true) throw new Error('the submission was not queued — this is the defect');
+  if (result.pending !== 1) throw new Error(`expected 1 item queued, got ${result.pending}`);
+  if (!result.mine.includes('req_q1')) {
+    throw new Error(`the cadet's own list does not show it waiting: ${JSON.stringify(result.mine)}`);
+  }
+  if (result.theirs.length) {
+    throw new Error(`another cadet was shown this queued submission: ${JSON.stringify(result.theirs)}`);
+  }
+});
+
+/**
+ * The rule that licenses queueing at all, and the one that must not leak.
+ *
+ * A queued attempt may have reached the server and lost its answer on the way
+ * back; the replay then gets "you have already submitted this feedback", and
+ * reporting that as a failure tells a cadet to redo filed work. A *first*
+ * attempt refused the same way is a genuine answer and must still throw.
+ */
+await step('"already submitted" is success on a replay and a refusal on a first try', async () => {
+  const result = await page.evaluate(async () => {
+    const { submitViaProxy } = await import('/js/storage/proxy.js');
+    const realFetch = window.fetch;
+    // The server's exact sentence, from `Code.gs:638`.
+    const refusal = () => Promise.resolve(new Response(
+      JSON.stringify({ ok: false, error: 'You have already submitted this feedback.' }),
+      { status: 200 }));
+    const payload = { idToken: 'tok', requestId: 'req_q1', formId: 'form_q1', answers: {} };
+    const out = { replay: null, first: null };
+    try {
+      window.fetch = refusal;
+      out.replay = await submitViaProxy('https://example.invalid/exec', payload, { replay: true })
+        .then((r) => ({ ok: true, duplicate: r.duplicate }), (e) => ({ ok: false, message: e.message }));
+      out.first = await submitViaProxy('https://example.invalid/exec', payload)
+        .then(() => ({ threw: false }), (e) => ({ threw: true, message: e.message }));
+      return out;
+    } finally {
+      window.fetch = realFetch;
+    }
+  });
+  if (result.replay?.ok !== true) {
+    throw new Error(`a replay treated the duplicate as a failure: ${result.replay?.message}`);
+  }
+  if (result.replay?.duplicate !== true) throw new Error('the replay did not report it as a duplicate');
+  if (result.first?.threw !== true) {
+    throw new Error('a first attempt accepted "already submitted" as success — the form would thank '
+      + 'a cadet for a submission they did not just make');
+  }
+});
+
+await step('a waiting submission is sent once a replayer can run, and the queue clears', async () => {
+  const result = await page.evaluate(async () => {
+    const q = await import('/js/storage/queue.js');
+    const seen = [];
+    let handed = null;
+    q.setSubmitReplayer(async (data) => {
+      seen.push(data.requestId);
+      handed = Object.keys(data).sort();
+      return { duplicate: false };
+    });
+    try {
+      // No adapter is needed: a submission never touches `writeDoc`.
+      const summary = await q.drain({});
+      return {
+        seen,
+        sent: summary.sent,
+        dropped: summary.dropped,
+        pending: (await q.queueState()).pending,
+        mine: [...q.pendingSubmits('cadet.one')],
+        // What the replayer was handed. A stored ID token would be both expired
+        // by the time the device is back online and worth stealing off the
+        // laptop; the live session supplies one at replay time instead.
+        handed,
+      };
+    } finally {
+      q.setSubmitReplayer(null);
+    }
+  });
+  if (result.sent !== 1) throw new Error(`expected 1 sent, got ${result.sent}`);
+  if (result.dropped) throw new Error(`a submission was discarded: ${result.dropped}`);
+  if (result.pending !== 0) throw new Error(`queue did not clear: ${result.pending} left`);
+  if (result.mine.length) throw new Error('the cadet is still shown as waiting after it sent');
+  if (!result.seen.includes('req_q1')) throw new Error('the replayer never saw the submission');
+  const token = (result.handed || []).filter((k) => /token/i.test(k));
+  if (token.length) {
+    throw new Error(`a credential was stored with the queued submission: ${token.join(', ')}`);
+  }
 });
 
 await browser.close();

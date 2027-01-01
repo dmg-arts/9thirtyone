@@ -360,3 +360,57 @@ export function highlight(text, matches) {
 
   return escaped.replace(new RegExp(`(${terms.join('|')})`, 'gi'), '<mark>$1</mark>');
 }
+
+/* ------------------------------------------------------------------ *
+ * Submit-time screening (stage 4)
+ * ------------------------------------------------------------------ */
+
+/** The shape version stored with every screened response. */
+export const FLAGS_VERSION = 1;
+
+/**
+ * Screens answers as they are submitted and returns what to store with them.
+ *
+ * Runs in the cadet's own browser, at submit, and returns **category ids and a
+ * count — never the text, never an excerpt, never a matched term.** That is the
+ * whole privacy argument: the thing that reads a cadet's words is the cadet's
+ * own device, and what leaves it is a label.
+ *
+ * Why it exists: `js/views/analysis.js` screens every response in scope on
+ * every visit, including forms withheld below the disclosure threshold — and it
+ * does that deliberately, because a disclosure of hazing or a cadet in crisis
+ * cannot wait for a third response to arrive. That is also what stops the
+ * analysis screens being made lazy. Screening once, here, is what unlocks it.
+ *
+ * **A clean response returns an empty object, not null, and that matters more
+ * than anything else here.** The *absence* of `flags` on a stored record is the
+ * signal for "written before screening existed — screen the body the old way".
+ * If clean and unknown were indistinguishable, a later lazy reader would skip
+ * exactly the historical records a disclosure is most likely to sit in. There is
+ * no safe backfill to repair that afterwards: doing it server-side needs the
+ * lexicon inside `Code.gs`, which that file refuses in writing, and doing it
+ * client-side needs a write action letting a client set flags on a response it
+ * does not own — which hands an instructor who is the subject of a complaint the
+ * means to clear the flag that stops them deleting it.
+ *
+ * `answers` counts answers that matched, not matches. A response saying
+ * "hazing" three times in one box is one answer to read, and one concern.
+ *
+ * @param {Array<string>} texts  the free-text answers, in any order
+ * @returns {{v: number, categories: string[], answers: number}}
+ */
+export function flagsForTexts(texts) {
+  const categories = new Set();
+  let answers = 0;
+
+  for (const text of texts || []) {
+    const hits = screenText(String(text || ''));
+    if (!hits.length) continue;
+    answers++;
+    for (const hit of hits) categories.add(hit.categoryId);
+  }
+
+  // Sorted so two devices screening the same answers store the same bytes,
+  // which keeps a stored record diffable and a test's expectation stable.
+  return { v: FLAGS_VERSION, categories: [...categories].sort(), answers };
+}

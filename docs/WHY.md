@@ -76,7 +76,8 @@ Concretely, day to day:
   named cadets, with an open date and a due date.
 - Cadets open a link, sign in with the Google account the detachment already mails
   them at, and answer. Once each. On a phone, in the field if that is where they
-  are — though submitting needs a signal.
+  are, signal or not — an answer that cannot be sent is held on the device and
+  goes as soon as there is a connection.
 - Whoever owns that feedback opens a **panel** and gets the ratings analysed
   rather than stacked: distributions rather than averages, questions where the
   room genuinely split called out instead of averaged into the middle, written
@@ -125,12 +126,14 @@ The same mechanism carries the **join link**. Because the link holds the
 configuration — the Client ID, the folder, the server — a cadet taps it, signs in,
 and is done. No setup wizard, nothing pasted, nothing explained.
 
-Two smaller things worth knowing. It **opens offline** — the app and the feedback
-already issued to a cadet are held on the device, so it starts with no signal —
-but **submitting needs a connection** wherever the submission server is in use,
-which is every detachment with cadets. And it has **no third-party dependencies,
-no build step, and no vendor libraries.** The only external code it loads is
-Google's own sign-in script, from Google.
+Two smaller things worth knowing. It **works offline** — the app and the feedback
+already issued to a cadet are held on the device, so it starts with no signal,
+and a submission that cannot be sent is kept and replayed on reconnect. That
+second half only became true on 1 Jan 2027; before it, submitting needed a
+connection wherever the submission server was in use, which is every detachment
+with cadets. And it has **no third-party dependencies, no build step, and no
+vendor libraries.** The only external code it loads is Google's own sign-in
+script, from Google.
 
 ## 5. Who sees what
 

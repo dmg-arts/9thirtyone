@@ -1056,5 +1056,73 @@ check('the folder layout is frozen, and matches the client that reads it', () =>
   if (!used.has('activity')) throw new Error('the activity store is no longer addressed');
 });
 
+/* ---------- the replay contract (client item 10) ---------- */
+
+/**
+ * The one coupling in this feature that nothing else would catch.
+ *
+ * A queued submission is replayed, and a replay that comes back "you have
+ * already submitted this feedback" is treated as **success** — otherwise a
+ * cadet is told that filed work failed. The client recognises that refusal by
+ * matching prose, because `fail()` sends `{ok:false, error}` and no code. So
+ * the client's pattern and the server's sentence are a contract held together
+ * by nothing but these two files agreeing, and a reworded message would turn
+ * every successful replay into a false failure, silently.
+ */
+check('the client\'s duplicate pattern matches the sentence the script actually sends', () => {
+  const pattern = CLIENT.match(/const DUPLICATE = \/([^/]+)\/i;/);
+  if (!pattern) throw new Error('the client no longer defines a DUPLICATE pattern');
+  const re = new RegExp(pattern[1], 'i');
+
+  // Taken from the script rather than retyped, so this check cannot agree with
+  // a copy of the sentence that the script has since stopped sending.
+  const sentences = [...SOURCE.matchAll(/return fail\('([^']*already submitted[^']*)'\)/g)]
+    .map((m) => m[1]);
+  if (!sentences.length) {
+    throw new Error('the script no longer refuses a second submission with a matchable sentence — '
+      + 'if the refusal moved or was reworded, the client replay rule is now dead code');
+  }
+  const unmatched = sentences.filter((s) => !re.test(s));
+  if (unmatched.length) {
+    throw new Error(`the script says "${unmatched[0]}", which /${pattern[1]}/i does not match — `
+      + 'a replayed submission would report filed feedback as failed');
+  }
+});
+
+check('duplicate-as-success is scoped to replays and nothing else', () => {
+  // A first attempt refused this way is a true answer the cadet should see, so
+  // the guard has to test `replay` as well as the message. Without the flag in
+  // the condition, a form would thank somebody for a submission they did not
+  // just make.
+  const guard = CLIENT.match(/if \(([^)]*DUPLICATE\.test[^)]*)\)/);
+  if (!guard) throw new Error('nothing in the client tests the DUPLICATE pattern any more');
+  if (!/\breplay\b/.test(guard[1])) {
+    throw new Error(`the duplicate refusal is accepted without checking it is a replay: ${guard[1]}`);
+  }
+});
+
+check('the queue honours the transient flag the proxy client sets', () => {
+  const QUEUE = readFileSync(new URL('../../js/storage/queue.js', import.meta.url), 'utf8');
+  const body = QUEUE.slice(QUEUE.indexOf('export function isTransient'));
+  const end = body.indexOf('\n}');
+  if (!/err\?\.transient === true/.test(body.slice(0, end))) {
+    throw new Error('isTransient no longer honours `err.transient`, so a submission that timed out '
+      + 'while online would be reported as permanent and never queued — `postJson` marks that '
+      + 'case with a message ("did not answer in time") that matches none of the keywords below it');
+  }
+});
+
+check('a queued submission carries no credential', () => {
+  const VIEW = readFileSync(new URL('../../js/views/student.js', import.meta.url), 'utf8');
+  const start = VIEW.indexOf('const queued = {');
+  if (start < 0) throw new Error('the student view no longer builds a queued submission payload');
+  const payload = VIEW.slice(start, VIEW.indexOf('};', start));
+  if (/idToken|token/i.test(payload)) {
+    throw new Error('an ID token is stored with the queued submission — it would be expired by the '
+      + 'time the device reconnects, and is worth more to whoever picks the laptop up than the '
+      + 'submission it would send');
+  }
+});
+
 console.log(failures ? `\n${failures} proxy check(s) failed.` : '\nAll proxy checks passed.');
 process.exit(failures ? 1 : 0);

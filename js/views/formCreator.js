@@ -372,7 +372,7 @@ async function drawCreator(root, params, panel) {
             ? `Everyone on the roster at ${draft.asClass} — ${pluralize(eligible().length, 'student')}.`
             : `Everyone on the roster — ${pluralize(eligible().length, 'student')}.`)));
       } else {
-        mount(picker, studentPicker());
+        mount(picker, studentPicker(refreshWarning));
       }
       refreshWarning();
     }
@@ -408,7 +408,22 @@ async function drawCreator(root, params, panel) {
     return students.filter((s) => !draft.asClass || !s.asClass || s.asClass === draft.asClass);
   }
 
-  function studentPicker() {
+  /**
+   * The cadet list. `onToggle` runs after each tick.
+   *
+   * A parameter rather than ambient scope, deliberately. `refreshWarning`
+   * lives inside `audienceCard` and this function is its sibling, so calling
+   * it directly is a `ReferenceError` — which is precisely what shipped, and
+   * stayed invisible, because the throw is the last statement in a change
+   * handler and `window.onerror` is silent on screen by design. A console on
+   * the device named it on 2 January 2027 after the counter reached 17.
+   *
+   * Hoisting `warningHost` up to this scope instead would be worse: this
+   * function's body calls `audienceCard()` near the top, long before a
+   * `const` declared down here is initialised, so the fix would trade a
+   * `ReferenceError` for a temporal-dead-zone one.
+   */
+  function studentPicker(onToggle) {
     const wrap = el('div', { class: 'stack-sm' });
     const list = el('div', { class: 'picker' });
     const countLabel = el('span', { class: 'muted' });
@@ -439,7 +454,7 @@ async function drawCreator(root, params, panel) {
                 ? [...new Set([...draft.assignedUsernames, student.username])]
                 : draft.assignedUsernames.filter((u) => u !== student.username);
               countLabel.textContent = `${draft.assignedUsernames.length} selected`;
-              refreshWarning();
+              onToggle();
             },
           }),
           el('span', {},
@@ -456,11 +471,15 @@ async function drawCreator(root, params, panel) {
         search,
         el('button', {
           type: 'button', class: 'btn btn--sm',
-          onclick: () => { draft.assignedUsernames = eligible().map((s) => s.username); paint(); },
+          onclick: () => {
+            draft.assignedUsernames = eligible().map((s) => s.username);
+            paint();
+            onToggle();
+          },
         }, 'Select all'),
         el('button', {
           type: 'button', class: 'btn btn--sm',
-          onclick: () => { draft.assignedUsernames = []; paint(); },
+          onclick: () => { draft.assignedUsernames = []; paint(); onToggle(); },
         }, 'Clear')),
       countLabel,
       list);

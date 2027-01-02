@@ -169,6 +169,63 @@ await step('narrow the audience and filter the cadet list', async () => {
   await page.click('button:has-text("Select all")');
 });
 
+/*
+ * The step the suite was missing, and the reason a real throw survived a green
+ * run for weeks. Everything above drives the same screen -- the `some` radio,
+ * the search box, `Select all`, `Clear` -- and none of it ticks an individual
+ * cadet, which is the only control wired to the warning refresher.
+ *
+ * A new form is anonymous by default and the roster holds exactly
+ * `PRIVACY.minResponsesToShow` cadets, so one tick is under the threshold and
+ * all three are at it: the warning must appear and then clear. Asserted on the
+ * rendered notice rather than on `draft`, because the bug was never in the
+ * state -- the selection was always right, only the screen was wrong.
+ */
+await step('ticking a cadet refreshes the anonymity warning', async () => {
+  const WARNING = '.notice--warn:has-text("This form will never show results")';
+
+  await page.click('input[value="some"]', { force: true });
+  await page.waitForSelector('.picker__row input[type=checkbox]', { timeout: 5000 });
+
+  // Clear first, and only then take handles: `paint()` remounts the list, so
+  // anything captured beforehand is detached.
+  await page.click('button:has-text("Clear")');
+  await page.waitForTimeout(150);
+  if (await page.$(WARNING)) throw new Error('no cadets selected, but the warning is up');
+
+  const boxes = await page.$$('.picker__row input[type=checkbox]');
+  if (boxes.length !== 3) throw new Error(`expected 3 cadet checkboxes, found ${boxes.length}`);
+
+  await boxes[0].click({ force: true });
+  await page.waitForTimeout(150);
+  if (!await page.$(WARNING)) {
+    throw new Error('one cadet on an anonymous form is under the threshold, but no warning shown');
+  }
+
+  await page.click('button:has-text("Select all")');
+  await page.waitForTimeout(150);
+  if (await page.$(WARNING)) {
+    throw new Error('all three cadets meets the threshold, but the warning is still up');
+  }
+
+  // Back under the threshold, to cover the tick in the other direction -- and
+  // then `Clear`, which is the third and last caller of the refresher. Handles
+  // are taken again because `Select all` remounted the list.
+  const after = await page.$$('.picker__row input[type=checkbox]');
+  await after[0].click({ force: true });
+  await page.waitForTimeout(150);
+  if (!await page.$(WARNING)) throw new Error('two of three cadets is under the threshold, but no warning shown');
+
+  await page.click('button:has-text("Clear")');
+  await page.waitForTimeout(150);
+  if (await page.$(WARNING)) throw new Error('the selection was cleared, but the warning is still up');
+
+  // Hand the form back with a valid audience. `Selected cadets` with nothing
+  // ticked fails the save rule, and the steps below this one save a draft.
+  await page.click('button:has-text("Select all")');
+  await page.waitForTimeout(150);
+});
+
 await step('preview the form', async () => {
   await page.click('button:has-text("Preview")');
   await page.waitForTimeout(500);
